@@ -19,6 +19,8 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <map>
+#include <stdexcept>
 #include <optional>
 #include <queue>
 #include <regex>
@@ -52,6 +54,8 @@
 
 namespace fs = std::filesystem;
 
+#include "checkpoint_dir.h"
+
 static constexpr const char* APP_VERSION = "5.3.0-native-cpp-external-dedupe";
 
 struct Args {
@@ -61,6 +65,7 @@ struct Args {
     bool gui = false;
     bool scan = false;
     bool dedupe_only = false;
+    bool resume = false;
     bool dedupe_interactive = false;
     std::vector<std::string> paths;
     std::vector<std::string> keywords;
@@ -327,16 +332,6 @@ static std::string json_escape(std::string_view v) {
     return out;
 }
 
-static std::string sanitize_txt(std::string_view v) {
-    std::string out;
-    out.reserve(v.size());
-    for (char ch : v) {
-        if (ch == '\n' || ch == '\r') out.push_back(' ');
-        else out.push_back(ch);
-    }
-    return trim_copy(out);
-}
-
 static bool is_utf8_bom_at(std::string_view v, size_t i) {
     return i + 3 <= v.size()
         && static_cast<unsigned char>(v[i]) == 0xEF
@@ -357,6 +352,9 @@ static std::string normalize_field_for_output(std::string_view v) {
     // removes BOM/zero-width bytes and normalizes control whitespace that can
     // make two rows look identical but compare different internally.
     v = trim_view(v);
+    if (std::all_of(v.begin(), v.end(), [](unsigned char c) { return c >= 0x20 && c <= 0x7E; })) {
+        return std::string(v);
+    }
     std::string out;
     out.reserve(v.size());
     bool last_was_space = false;
@@ -431,6 +429,12 @@ static fs::path make_temp_output_path(const fs::path& output) {
     std::ostringstream os;
     os << name << ".tmp." << current_process_id_number() << "." << tick;
     return parent.empty() ? fs::path(os.str()) : (parent / os.str());
+}
+
+static bool is_checkpoint_dir(const fs::path& p) {
+    if (p.extension() != ".rgs-resume") return false;
+    std::error_code ec;
+    return fs::exists(p / ".rgs-owner", ec) || fs::exists(p / ".rgs-owner-keep", ec);
 }
 
 static bool looks_like_output_temp_file(const fs::path& candidate, const fs::path& output) {
@@ -652,12 +656,12 @@ public:
         }
     }
 
-    bool open() {
+    bool open(const fs::path& staging_path = {}) {
         if (!final_path_.parent_path().empty()) {
             std::error_code ec;
             fs::create_directories(final_path_.parent_path(), ec);
         }
-        tmp_path_ = make_temp_output_path(final_path_);
+        tmp_path_ = staging_path.empty() ? make_temp_output_path(final_path_) : staging_path;
         fp_.open(tmp_path_, std::ios::binary | std::ios::trunc);
         if (!fp_) return false;
         if (args_.format == "csv") {
@@ -668,7 +672,7 @@ public:
         return true;
     }
 
-    void write(const TripleView& t, const std::string& file, uint64_t line_no, std::string_view source_line, const std::string& matches) {
+    void write(const TripleView& t, std::string_view file, uint64_t line_no, std::string_view source_line, const std::string& matches) {
         if (args_.format == "csv") {
             if (args_.columns == "full") {
                 fp_ << csv_escape(t.a) << ',' << csv_escape(t.b) << ',' << csv_escape(t.c) << ','
@@ -676,8 +680,6 @@ public:
             } else {
                 fp_ << csv_escape(t.a) << ',' << csv_escape(t.b) << ',' << csv_escape(t.c) << '\n';
             }
-        } else if (args_.format == "txt") {
-            fp_ << sanitize_txt(t.a) << ':' << sanitize_txt(t.b) << ':' << sanitize_txt(t.c) << '\n';
         } else if (args_.format == "jsonl") {
             if (args_.columns == "full") {
                 fp_ << "{\"A\":\"" << json_escape(t.a) << "\",\"B\":\"" << json_escape(t.b)
@@ -689,7 +691,8 @@ public:
                     << "\",\"C\":\"" << json_escape(t.c) << "\"}\n";
             }
         } else {
-            fp_ << sanitize_txt(t.a) << ':' << sanitize_txt(t.b) << ':' << sanitize_txt(t.c) << '\n';
+            // Both callers supply normalized fields, including whitespace and line endings.
+            fp_ << t.a << ':' << t.b << ':' << t.c << '\n';
         }
     }
 
@@ -703,16 +706,14 @@ public:
             return false;
         }
         fp_.close();
-        std::error_code ec;
-        fs::rename(tmp_path_, final_path_, ec);
-        if (ec) {
-            std::error_code remove_ec;
-            fs::remove(final_path_, remove_ec);
-            ec.clear();
-            fs::rename(tmp_path_, final_path_, ec);
+        if (!fp_) {
+            if (error_message) *error_message = "Failed while closing temporary output: " + tmp_path_.string();
+            return false;
         }
-        if (ec) {
-            if (error_message) *error_message = "Cannot move temporary output into place: " + ec.message();
+        try {
+            replace_file(tmp_path_, final_path_);
+        } catch (const std::exception& e) {
+            if (error_message) *error_message = e.what();
             return false;
         }
         committed_ = true;
@@ -896,13 +897,13 @@ private:
             if (!fs::exists(root, ec)) continue;
             if (fs::is_regular_file(root, ec)) {
                 add_file(root, files, stats);
-            } else if (fs::is_directory(root, ec)) {
+            } else if (fs::is_directory(root, ec) && !is_checkpoint_dir(root)) {
                 fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
                 while (it != end) {
                     const fs::path p = it->path();
                     std::error_code ec2;
                     if (it->is_directory(ec2)) {
-                        if (wildcard_excluded(args_.exclude_globs, p)) it.disable_recursion_pending();
+                        if (is_checkpoint_dir(p) || wildcard_excluded(args_.exclude_globs, p)) it.disable_recursion_pending();
                     } else if (it->is_regular_file(ec2)) {
                         add_file(p, files, stats);
                     }
@@ -1057,17 +1058,17 @@ struct DedupeRecord {
     }
 };
 
-static bool dedupe_record_less(const DedupeRecord& x, const DedupeRecord& y) {
+static constexpr auto dedupe_record_less = [](const auto& x, const auto& y) {
     if (x.a != y.a) return x.a < y.a;
     if (x.b != y.b) return x.b < y.b;
     if (x.c != y.c) return x.c < y.c;
     if (x.file != y.file) return x.file < y.file;
     return x.line < y.line;
-}
+};
 
-static bool dedupe_record_equal_abc(const DedupeRecord& x, const DedupeRecord& y) {
+static constexpr auto dedupe_record_equal_abc = [](const auto& x, const auto& y) {
     return x.a == y.a && x.b == y.b && x.c == y.c;
-}
+};
 
 static size_t approx_record_memory(const DedupeRecord& r) {
     return sizeof(DedupeRecord) + r.a.size() + r.b.size() + r.c.size() + r.file.size() + r.source_line.size();
@@ -1080,32 +1081,13 @@ static bool write_u64_le_stream(std::ofstream& out, uint64_t value) {
     return static_cast<bool>(out);
 }
 
-static bool read_u64_le_stream(std::ifstream& in, uint64_t& value) {
-    char buf[8];
-    if (!in.read(buf, sizeof(buf))) return false;
-    value = 0;
-    for (int i = 0; i < 8; ++i) value |= (static_cast<uint64_t>(static_cast<unsigned char>(buf[i])) << (i * 8));
-    return true;
-}
-
-static bool write_string_stream(std::ofstream& out, const std::string& value) {
+static bool write_string_stream(std::ofstream& out, std::string_view value) {
     if (!write_u64_le_stream(out, static_cast<uint64_t>(value.size()))) return false;
     if (!value.empty()) out.write(value.data(), static_cast<std::streamsize>(value.size()));
     return static_cast<bool>(out);
 }
 
-static bool read_string_stream(std::ifstream& in, std::string& value) {
-    uint64_t n = 0;
-    if (!read_u64_le_stream(in, n)) return false;
-    // Chunks are generated by this process. This guard avoids runaway allocation if
-    // a temp file is corrupted or manually replaced.
-    if (n > (1ULL << 34)) return false;
-    value.assign(static_cast<size_t>(n), '\0');
-    if (n > 0 && !in.read(value.data(), static_cast<std::streamsize>(n))) return false;
-    return true;
-}
-
-static bool write_record_stream(std::ofstream& out, const DedupeRecord& r, bool full_columns) {
+static bool write_record_stream(std::ofstream& out, const auto& r, bool full_columns) {
     if (!write_string_stream(out, r.a)) return false;
     if (!write_string_stream(out, r.b)) return false;
     if (!write_string_stream(out, r.c)) return false;
@@ -1117,111 +1099,181 @@ static bool write_record_stream(std::ofstream& out, const DedupeRecord& r, bool 
     return static_cast<bool>(out);
 }
 
-static bool read_record_stream(std::ifstream& in, DedupeRecord& r, bool full_columns) {
-    DedupeRecord tmp;
-    if (!read_string_stream(in, tmp.a)) return false;
-    if (!read_string_stream(in, tmp.b)) return false;
-    if (!read_string_stream(in, tmp.c)) return false;
-    if (full_columns) {
-        if (!read_string_stream(in, tmp.file)) return false;
-        if (!read_u64_le_stream(in, tmp.line)) return false;
-        if (!read_string_stream(in, tmp.source_line)) return false;
-    }
-    r = std::move(tmp);
-    return true;
-}
+struct ChunkRow : TripleView {
+    std::string_view file, source_line;
+    uint64_t line = 0;
+    TripleView view() const { return *this; }
+};
 
 class ChunkReader {
 public:
-    ChunkReader() = default;
-    bool open(const fs::path& path, bool full_columns) {
-        full_columns_ = full_columns;
-        in_.open(path, std::ios::binary);
-        return static_cast<bool>(in_);
+    void open(const fs::path& path) {
+        path_ = path;
+        if (!mapping_.open_file(path)) throw std::runtime_error("Cannot map chunk: " + path.generic_string());
+        remaining_ = std::string_view(mapping_.data(), mapping_.size());
     }
-    bool next(DedupeRecord& out) {
-        if (!in_) return false;
-        return read_record_stream(in_, out, full_columns_);
+
+    bool next(bool full_columns) {
+        if (remaining_.empty()) return false;
+        row.a = read_string();
+        row.b = read_string();
+        row.c = read_string();
+        if (full_columns) {
+            row.file = read_string();
+            row.line = read_u64();
+            row.source_line = read_string();
+        }
+        return true;
     }
+
+    ChunkRow row;
 private:
-    std::ifstream in_;
-    bool full_columns_ = false;
-};
-
-struct MergeNode {
-    DedupeRecord rec;
-    size_t reader = 0;
-};
-
-struct MergeNodeGreater {
-    bool operator()(const MergeNode& x, const MergeNode& y) const {
-        return dedupe_record_less(y.rec, x.rec);
+    uint64_t read_u64() {
+        if (remaining_.size() < 8) throw std::runtime_error("Truncated chunk: " + path_.generic_string());
+        uint64_t value = 0;
+        for (size_t i = 0; i < 8; ++i) {
+            value |= static_cast<uint64_t>(static_cast<unsigned char>(remaining_[i])) << (i * 8);
+        }
+        remaining_.remove_prefix(8);
+        return value;
     }
+
+    std::string_view read_string() {
+        uint64_t n = read_u64();
+        if (n > remaining_.size()) throw std::runtime_error("Truncated chunk: " + path_.generic_string());
+        auto field = remaining_.substr(0, static_cast<size_t>(n));
+        remaining_.remove_prefix(field.size());
+        return field;
+    }
+
+    fs::path path_;
+    MappedFile mapping_;
+    std::string_view remaining_;
 };
+
+template<class Emit>
+static uint64_t merge_sorted_chunks(const std::vector<fs::path>& group, bool full_columns, Emit emit) {
+    std::vector<ChunkReader> readers(group.size());
+    auto greater = [&](size_t x, size_t y) { return dedupe_record_less(readers[y].row, readers[x].row); };
+    std::priority_queue<size_t, std::vector<size_t>, decltype(greater)> heap(greater);
+    for (size_t i = 0; i < readers.size(); ++i) {
+        readers[i].open(group[i]);
+        if (readers[i].next(full_columns)) heap.push(i);
+    }
+    std::optional<TripleView> previous;
+    uint64_t unique = 0;
+    while (!heap.empty()) {
+        size_t i = heap.top();
+        heap.pop();
+        const auto& row = readers[i].row;
+        if (!previous || !dedupe_record_equal_abc(*previous, row)) {
+            emit(row);
+            previous = row.view();
+            ++unique;
+        }
+        if (readers[i].next(full_columns)) heap.push(i);
+    }
+    return unique;
+}
+
+#include "dedupe_checkpoint.h"
 
 class DirectoryDeduper {
 public:
     explicit DirectoryDeduper(Args args) : args_(std::move(args)) {}
-    ~DirectoryDeduper() { cleanup_temp_dir(); }
+    ~DirectoryDeduper() { if (!args_.resume) cleanup_temp_dir(); }
 
     bool run(Stats& stats, std::string* error_message = nullptr) {
-        start_ = std::chrono::steady_clock::now();
-        if (args_.threads == 0) args_.threads = 1;  // Standalone dedupe defaults to lowest memory.
-        if (!validate(error_message)) return false;
-        if (!prepare_temp_dir(error_message)) return false;
-
-        std::vector<fs::path> files = collect_files(stats);
-        if (files.empty()) {
-            if (error_message) *error_message = "No input files matched the filters.";
+        try {
+            return run_job(stats, error_message);
+        } catch (const std::exception& e) {
+            if (error_message) *error_message = e.what();
             return false;
         }
+    }
 
-        const unsigned nthreads = std::min<unsigned>(args_.threads, static_cast<unsigned>(files.size()));
-        const size_t total_cap = std::max<size_t>(args_.dedupe_chunk_bytes, 16ULL * 1024ULL * 1024ULL);
-        const size_t per_thread_cap = std::max<size_t>(8ULL * 1024ULL * 1024ULL, total_cap / std::max<unsigned>(1, nthreads));
+private:
+    bool run_job(Stats& stats, std::string* error_message) {
+        start_ = std::chrono::steady_clock::now();
+        if (args_.threads == 0) args_.threads = 1;
+        if (!validate(error_message) || !prepare_temp_dir(error_message)) return false;
 
-        std::atomic<size_t> index{0};
-        std::vector<std::thread> workers;
-        for (unsigned i = 0; i < nthreads; ++i) {
-            workers.emplace_back([&, per_thread_cap]() {
-                std::vector<DedupeRecord> local_rows;
-                local_rows.reserve(8192);
-                size_t local_bytes = 0;
-                while (true) {
-                    if (fatal_.load(std::memory_order_relaxed)) break;
-                    size_t pos = index.fetch_add(1, std::memory_order_relaxed);
-                    if (pos >= files.size()) break;
-                    scan_file(files[pos], stats, local_rows, local_bytes, per_thread_cap, error_message);
+        auto files = collect_files(stats);
+        if (files.empty()) throw std::runtime_error("No input files matched the filters.");
+        const size_t lanes = std::min<size_t>(args_.threads, files.size());
+        const size_t cap = std::max<size_t>(8ULL << 20, args_.dedupe_chunk_bytes / lanes);
+        std::vector<ScanCursor> cursors(lanes);
+        for (size_t i = 0; i < lanes; ++i) cursors[i].file = i;
+        std::string snapshot;
+        if (args_.resume) {
+            std::sort(files.begin(), files.end());
+            snapshot = input_snapshot(args_, files);
+            next_id_ = restore_checkpoint(temp_root_, snapshot, files, cursors, chunks_);
+            if (!args_.quiet && next_id_)
+                std::cerr << "Resuming dedupe: sorted chunks=" << chunks_.size() << "\n";
+        }
+
+        std::atomic<size_t> next_file{lanes};
+        std::vector<std::jthread> workers;
+        for (size_t i = 0; i < lanes; ++i) {
+            workers.emplace_back([&, i] {
+                try {
+                    auto& cursor = cursors[i];
+                    std::vector<DedupeRecord> rows;
+                    size_t memory = 0, since_checkpoint = 0;
+                    bool advanced = false;
+                    while (cursor.file < files.size() && !fatal_.load()) {
+                        scan_file(files[cursor.file], i, cursor, rows, memory, since_checkpoint, cap, stats);
+                        cursor.file = args_.resume ? cursor.file + lanes : next_file.fetch_add(1);
+                        cursor.offset = cursor.line = 0;
+                        advanced = true;
+                    }
+                    if (advanced && !fatal_.load()) flush_chunk(i, cursor, rows, memory);
+                } catch (const std::exception& e) {
+                    set_fatal(e.what(), error_message);
                 }
-                if (!fatal_.load(std::memory_order_relaxed)) flush_chunk(local_rows, local_bytes, stats, error_message);
             });
         }
-        for (auto& t : workers) t.join();
-        if (fatal_.load(std::memory_order_relaxed)) return false;
+        workers.clear();  // Join before reading worker cursors or merging chunks.
+        if (fatal_.load()) return false;
+        for (const auto& c : cursors) {
+            stats.files_scanned += c.files;
+            stats.bytes_scanned += c.bytes;
+            stats.candidate_lines += c.lines;
+            stats.parsed_triples += c.parsed;
+            stats.field_hits += c.parsed;
+        }
 
-        if (chunk_paths_.empty()) {
-            Writer writer(args_);
-            if (!writer.open()) {
-                if (error_message) *error_message = "Cannot open output file: " + args_.output;
-                return false;
+        while (chunks_.size() > args_.merge_fan_in) merge_group();
+        size_t depth = 0;
+        std::vector<fs::path> final_chunks;
+        for (auto [id, chunk] : chunks_) {
+            final_chunks.push_back(chunk_path(temp_root_, id));
+            depth = std::max(depth, chunk.depth);
+        }
+        Writer writer(args_);
+        const auto output_parent = fs::absolute(fs::path(args_.output)).parent_path();
+        const bool local_checkpoint = args_.resume && same_path_key(fs::absolute(temp_root_).parent_path(), output_parent);
+        if (!writer.open(local_checkpoint ? temp_root_ / "result.part" : fs::path{}))
+            throw std::runtime_error("Cannot open output: " + args_.output);
+        uint64_t written = 0;
+        const auto unique = merge_sorted_chunks(final_chunks, args_.columns == "full", [&](const auto& r) {
+            if (!args_.limit || written < args_.limit) {
+                writer.write(r.view(), r.file, r.line, r.source_line, "");
+                ++written;
             }
-            if (!writer.close_and_commit(error_message)) return false;
-            write_summary(stats, files.size(), 0, 0, 0);
-            return true;
-        }
-
-        size_t merge_passes = 0;
-        while (chunk_paths_.size() > std::max<size_t>(2, args_.merge_fan_in)) {
-            if (!merge_pass_to_chunks(stats, error_message)) return false;
-            ++merge_passes;
-        }
-
-        uint64_t unique_total = 0;
-        if (!merge_final_to_output(stats, unique_total, error_message)) return false;
-        write_summary(stats, files.size(), unique_total, chunk_paths_.size(), merge_passes);
+        });
+        if (args_.resume && snapshot != input_snapshot(args_, files))
+            throw std::runtime_error("Input files changed during dedupe; output was not published.");
+        if (!writer.close_and_commit(error_message)) return false;
+        stats.written = written;
+        stats.duplicates = stats.parsed_triples.load() - unique;
+        write_summary(stats, files.size(), unique, final_chunks.size(), depth);
+        if (args_.resume) checkpoint_.finish();
         return true;
     }
 
+public:
     double elapsed_seconds() const {
         auto end = std::chrono::steady_clock::now();
         std::chrono::duration<double> d = end - start_;
@@ -1230,6 +1282,8 @@ public:
 
 private:
     bool validate(std::string* err) {
+        if (!args_.summary.empty() && same_path_key(args_.output, args_.summary))
+            throw std::runtime_error("Output and summary require different files.");
         if (args_.paths.empty()) { if (err) *err = "No path provided."; return false; }
         std::string fmt = lower_ascii(args_.format);
         if (!(fmt == "csv" || fmt == "txt" || fmt == "jsonl")) { if (err) *err = "format must be csv/txt/jsonl"; return false; }
@@ -1247,6 +1301,18 @@ private:
     }
 
     bool prepare_temp_dir(std::string* error_message) {
+        if (args_.resume) {
+            fs::path output(args_.output);
+            auto base = args_.temp_dir.empty() ? output.parent_path() : fs::path(args_.temp_dir);
+            temp_root_ = base / (output.filename().string() + ".rgs-resume");
+            if (starts_with(normalized_path_key(output), normalized_path_key(temp_root_) + "/"))
+                throw std::runtime_error("Output must be outside the checkpoint directory.");
+            if (!args_.summary.empty() && (same_path_key(args_.summary, temp_root_) ||
+                starts_with(normalized_path_key(args_.summary), normalized_path_key(temp_root_) + "/")))
+                throw std::runtime_error("Summary must be outside the checkpoint directory.");
+            checkpoint_.open(temp_root_);
+            return true;
+        }
         fs::path base;
         if (!args_.temp_dir.empty()) base = fs::path(args_.temp_dir);
         else {
@@ -1273,13 +1339,6 @@ private:
         }
     }
 
-    fs::path new_chunk_path() {
-        uint64_t id = chunk_counter_.fetch_add(1, std::memory_order_relaxed);
-        std::ostringstream os;
-        os << "chunk_" << std::setw(8) << std::setfill('0') << id << ".bin";
-        return temp_root_ / os.str();
-    }
-
     std::vector<fs::path> collect_files(Stats& stats) {
         std::vector<fs::path> files;
         for (const auto& raw : args_.paths) {
@@ -1288,13 +1347,14 @@ private:
             if (!fs::exists(root, ec)) continue;
             if (fs::is_regular_file(root, ec)) {
                 add_file(root, files, stats);
-            } else if (fs::is_directory(root, ec)) {
+            } else if (fs::is_directory(root, ec) && !is_checkpoint_dir(root)) {
                 fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
                 while (it != end) {
                     const fs::path p = it->path();
                     std::error_code ec2;
                     if (it->is_directory(ec2)) {
-                        if (wildcard_excluded(args_.exclude_globs, p)) it.disable_recursion_pending();
+                        if (is_checkpoint_dir(p) || same_path_key(p, temp_root_) || wildcard_excluded(args_.exclude_globs, p))
+                            it.disable_recursion_pending();
                     } else if (it->is_regular_file(ec2)) {
                         add_file(p, files, stats);
                     }
@@ -1317,7 +1377,7 @@ private:
         if (!temp_root_.empty()) {
             std::string full = normalized_path_key(p);
             std::string tmp = normalized_path_key(temp_root_);
-            if (starts_with(full, tmp)) return;
+            if (starts_with(full, tmp + "/")) return;
         }
 
         if (!wildcard_match_any(args_.include_globs, p)) return;
@@ -1338,207 +1398,124 @@ private:
         }
     }
 
-    void scan_file(const fs::path& path, Stats& stats, std::vector<DedupeRecord>& local_rows, size_t& local_bytes, size_t cap_bytes, std::string* error_message) {
+    void scan_file(const fs::path& path, size_t lane, ScanCursor& cursor, std::vector<DedupeRecord>& rows,
+                   size_t& memory, size_t& since_checkpoint, size_t cap, Stats& stats) {
         MappedFile mf;
-        if (!mf.open_file(path)) { stats.errors.fetch_add(1, std::memory_order_relaxed); return; }
-        stats.files_scanned.fetch_add(1, std::memory_order_relaxed);
-        stats.bytes_scanned.fetch_add(static_cast<uint64_t>(mf.size()), std::memory_order_relaxed);
-        const char* base = mf.data();
-        size_t size = mf.size();
-        size_t pos = 0;
-        uint64_t line_no = 1;
-        std::string file_string;
-        if (args_.columns == "full") file_string = path.generic_string();
+        if (!mf.open_file(path)) {
+            if (args_.resume) {
+                if (fs::file_size(path) != 0) throw std::runtime_error("Cannot map input: " + path.string());
+            } else stats.errors.fetch_add(1);
+            return;
+        }
+        const auto size = mf.size();
+        const auto* base = mf.data();
+        size_t pos = cursor.offset;
+        const bool full = args_.columns == "full";
+        const std::string file = full ? path.generic_string() : "";
         while (pos < size && !fatal_.load(std::memory_order_relaxed)) {
             const char* start = base + pos;
-            const void* nlptr = std::memchr(start, '\n', size - pos);
-            size_t len;
-            if (nlptr) len = static_cast<const char*>(nlptr) - start;
-            else len = size - pos;
-            if (len > 0 && start[len - 1] == '\r') --len;
-            std::string_view line(start, len);
-            stats.candidate_lines.fetch_add(1, std::memory_order_relaxed);
-            auto parsed = parse_triple(line, args_.parse_mode);
-            if (parsed) {
-                OwnedTriple normalized = normalize_triple_for_output(*parsed);
-                if (!normalized.a.empty() && !normalized.b.empty()) {
-                    DedupeRecord record;
-                    record.a = std::move(normalized.a);
-                    record.b = std::move(normalized.b);
-                    record.c = std::move(normalized.c);
-                    if (args_.columns == "full") {
-                        record.file = file_string;
-                        record.line = line_no;
-                        record.source_line.assign(line.data(), line.size());
+            const auto* nl = static_cast<const char*>(std::memchr(start, '\n', size - pos));
+            const size_t end = nl ? static_cast<size_t>(nl - base) : size;
+            std::string_view line(start, end - pos);
+            if (line.ends_with('\r')) line.remove_suffix(1);
+            pos = end + (nl != nullptr);
+            ++cursor.line;
+            ++cursor.lines;
+            if (auto parsed = parse_triple(line, args_.parse_mode)) {
+                auto fields = normalize_triple_for_output(*parsed);
+                if (!fields.a.empty() && !fields.b.empty()) {
+                    auto& r = rows.emplace_back();
+                    r.a = std::move(fields.a);
+                    r.b = std::move(fields.b);
+                    r.c = std::move(fields.c);
+                    if (full) {
+                        r.file = file;
+                        r.line = cursor.line;
+                        r.source_line = line;
                     }
-                    local_bytes += approx_record_memory(record);
-                    local_rows.emplace_back(std::move(record));
-                    stats.parsed_triples.fetch_add(1, std::memory_order_relaxed);
-                    stats.field_hits.fetch_add(1, std::memory_order_relaxed);
-                    if (local_bytes >= cap_bytes) {
-                        flush_chunk(local_rows, local_bytes, stats, error_message);
-                        if (fatal_.load(std::memory_order_relaxed)) return;
-                    }
+                    memory += approx_record_memory(r);
+                    ++cursor.parsed;
                 }
             }
-            if (!nlptr) break;
-            pos = (static_cast<const char*>(nlptr) - base) + 1;
-            ++line_no;
+            since_checkpoint += pos - cursor.offset;
+            cursor.offset = pos;
+            if (memory >= cap || (args_.resume && since_checkpoint >= cap)) {
+                flush_chunk(lane, cursor, rows, memory);
+                since_checkpoint = 0;
+            }
         }
+        ++cursor.files;
+        cursor.bytes += size;
     }
 
-    void release_local_rows(std::vector<DedupeRecord>& rows, size_t& bytes) {
-        std::vector<DedupeRecord>().swap(rows);
-        rows.reserve(8192);
-        bytes = 0;
-    }
-
-    void flush_chunk(std::vector<DedupeRecord>& rows, size_t& bytes, Stats& stats, std::string* error_message) {
-        if (rows.empty() || fatal_.load(std::memory_order_relaxed)) return;
-        std::sort(rows.begin(), rows.end(), dedupe_record_less);
-        fs::path out_path = new_chunk_path();
-        std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
-        if (!out) { set_fatal("Cannot open temp chunk for writing: " + out_path.generic_string(), error_message); return; }
-        bool have_prev = false;
-        std::string prev_a, prev_b, prev_c;
-        uint64_t unique_in_chunk = 0;
-        for (const auto& r : rows) {
-            if (have_prev && prev_a == r.a && prev_b == r.b && prev_c == r.c) {
-                stats.duplicates.fetch_add(1, std::memory_order_relaxed);
-                continue;
+    void flush_chunk(size_t lane, ScanCursor& cursor, std::vector<DedupeRecord>& rows, size_t& memory) {
+        if (rows.empty() && !args_.resume) return;
+        const uint64_t id = next_id_.fetch_add(1);
+        uint64_t size = 0;
+        if (!rows.empty()) {
+            std::sort(rows.begin(), rows.end(), dedupe_record_less);
+            auto path = chunk_path(temp_root_, id);
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.exceptions(std::ios::failbit | std::ios::badbit);
+            const DedupeRecord* prev = nullptr;
+            for (const auto& r : rows) {
+                if (!prev || !dedupe_record_equal_abc(*prev, r)) {
+                    write_record_stream(out, r, args_.columns == "full");
+                    prev = &r;
+                }
             }
-            have_prev = true;
-            prev_a = r.a;
-            prev_b = r.b;
-            prev_c = r.c;
-            if (!write_record_stream(out, r, args_.columns == "full")) {
-                set_fatal("Failed while writing temp chunk: " + out_path.generic_string(), error_message);
-                return;
-            }
-            ++unique_in_chunk;
+            size = static_cast<uint64_t>(out.tellp());
+            out.close();
+            rows.clear();
+            memory = 0;
         }
-        out.close();
-        if (!out) { set_fatal("Failed while closing temp chunk: " + out_path.generic_string(), error_message); return; }
-        {
+        if (args_.resume) {
+            std::ostringstream s;
+            s << "S " << size << ' ' << lane << ' ' << ++cursor.sequence << ' ' << cursor.file << ' ' << cursor.offset << ' '
+              << cursor.line << ' ' << cursor.lines << ' ' << cursor.parsed << ' ' << cursor.files
+              << ' ' << cursor.bytes << '\n';
+            publish_metadata(commit_path(temp_root_, id), s.str());
+        }
+        if (size) {
             std::lock_guard<std::mutex> lock(chunk_mutex_);
-            chunk_paths_.push_back(out_path);
+            chunks_.emplace(id, SortedChunk{size, 0});
+            if (!args_.quiet && chunks_.size() % 50 == 0)
+                std::cerr << "dedupe chunks=" << chunks_.size() << "\n";
         }
-        if (!args_.quiet) {
-            uint64_t idx = chunks_written_.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (idx % 50 == 0) {
-                std::cerr << "dedupe chunks=" << idx << " parsed=" << stats.parsed_triples.load()
-                          << " dup=" << stats.duplicates.load()
-                          << " elapsed=" << std::fixed << std::setprecision(2) << elapsed_seconds() << "s\n";
-            }
-        }
-        release_local_rows(rows, bytes);
     }
 
-    bool merge_chunk_group_to_chunk(const std::vector<fs::path>& group, const fs::path& out_path, Stats& stats, std::string* error_message) {
-        std::vector<ChunkReader> readers(group.size());
-        for (size_t i = 0; i < group.size(); ++i) {
-            if (!readers[i].open(group[i], args_.columns == "full")) {
-                if (error_message) *error_message = "Cannot open temp chunk for reading: " + group[i].generic_string();
-                return false;
-            }
+    void merge_group() {
+        std::vector<fs::path> group;
+        std::ostringstream inputs;
+        size_t depth = 0;
+        auto end = chunks_.begin();
+        for (size_t i = 0; i < args_.merge_fan_in; ++i, ++end) {
+            group.push_back(chunk_path(temp_root_, end->first));
+            inputs << ' ' << end->first;
+            depth = std::max(depth, end->second.depth + 1);
         }
-        std::priority_queue<MergeNode, std::vector<MergeNode>, MergeNodeGreater> pq;
-        for (size_t i = 0; i < readers.size(); ++i) {
-            DedupeRecord rec;
-            if (readers[i].next(rec)) pq.push(MergeNode{std::move(rec), i});
-        }
-        std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
-        if (!out) { if (error_message) *error_message = "Cannot create merged temp chunk: " + out_path.generic_string(); return false; }
-        bool have_prev = false;
-        std::string prev_a, prev_b, prev_c;
-        while (!pq.empty()) {
-            MergeNode node = std::move(const_cast<MergeNode&>(pq.top()));
-            pq.pop();
-            if (have_prev && prev_a == node.rec.a && prev_b == node.rec.b && prev_c == node.rec.c) {
-                stats.duplicates.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                have_prev = true;
-                prev_a = node.rec.a;
-                prev_b = node.rec.b;
-                prev_c = node.rec.c;
-                if (!write_record_stream(out, node.rec, args_.columns == "full")) {
-                    if (error_message) *error_message = "Failed while writing merged temp chunk: " + out_path.generic_string();
-                    return false;
-                }
-            }
-            DedupeRecord next;
-            if (readers[node.reader].next(next)) pq.push(MergeNode{std::move(next), node.reader});
-        }
+        const uint64_t id = next_id_++;
+        const auto path = chunk_path(temp_root_, id);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        const bool full = args_.columns == "full";
+        merge_sorted_chunks(group, full, [&](const auto& r) { write_record_stream(out, r, full); });
+        const auto bytes = static_cast<uint64_t>(out.tellp());
         out.close();
-        if (!out) { if (error_message) *error_message = "Failed while closing merged temp chunk: " + out_path.generic_string(); return false; }
-        return true;
-    }
-
-    bool merge_pass_to_chunks(Stats& stats, std::string* error_message) {
-        std::vector<fs::path> old_chunks;
-        { std::lock_guard<std::mutex> lock(chunk_mutex_); old_chunks.swap(chunk_paths_); }
-        std::vector<fs::path> new_chunks;
-        for (size_t i = 0; i < old_chunks.size(); i += args_.merge_fan_in) {
-            size_t e = std::min(old_chunks.size(), i + args_.merge_fan_in);
-            std::vector<fs::path> group(old_chunks.begin() + static_cast<std::ptrdiff_t>(i), old_chunks.begin() + static_cast<std::ptrdiff_t>(e));
-            fs::path out = new_chunk_path();
-            if (!merge_chunk_group_to_chunk(group, out, stats, error_message)) return false;
-            new_chunks.push_back(out);
-            for (const auto& p : group) { std::error_code ec; fs::remove(p, ec); }
+        if (args_.resume) {
+            std::ostringstream s;
+            s << "M " << bytes << ' ' << group.size() << inputs.str() << '\n';
+            publish_metadata(commit_path(temp_root_, id), s.str());
         }
-        { std::lock_guard<std::mutex> lock(chunk_mutex_); chunk_paths_.swap(new_chunks); }
-        if (!args_.quiet) {
-            std::cerr << "merge pass complete: chunks=" << chunk_paths_.size()
-                      << " dup=" << stats.duplicates.load()
-                      << " elapsed=" << std::fixed << std::setprecision(2) << elapsed_seconds() << "s\n";
-        }
-        return true;
-    }
-
-    bool merge_final_to_output(Stats& stats, uint64_t& unique_total, std::string* error_message) {
-        std::vector<ChunkReader> readers(chunk_paths_.size());
-        for (size_t i = 0; i < chunk_paths_.size(); ++i) {
-            if (!readers[i].open(chunk_paths_[i], args_.columns == "full")) {
-                if (error_message) *error_message = "Cannot open temp chunk for final merge: " + chunk_paths_[i].generic_string();
-                return false;
-            }
-        }
-        std::priority_queue<MergeNode, std::vector<MergeNode>, MergeNodeGreater> pq;
-        for (size_t i = 0; i < readers.size(); ++i) {
-            DedupeRecord rec;
-            if (readers[i].next(rec)) pq.push(MergeNode{std::move(rec), i});
-        }
-        Writer writer(args_);
-        if (!writer.open()) { if (error_message) *error_message = "Cannot open output file: " + args_.output; return false; }
-        bool have_prev = false;
-        std::string prev_a, prev_b, prev_c;
-        while (!pq.empty()) {
-            MergeNode node = std::move(const_cast<MergeNode&>(pq.top()));
-            pq.pop();
-            if (have_prev && prev_a == node.rec.a && prev_b == node.rec.b && prev_c == node.rec.c) {
-                stats.duplicates.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                have_prev = true;
-                prev_a = node.rec.a;
-                prev_b = node.rec.b;
-                prev_c = node.rec.c;
-                ++unique_total;
-                if (args_.limit == 0 || stats.written.load(std::memory_order_relaxed) < args_.limit) {
-                    TripleView view = node.rec.view();
-                    writer.write(view, node.rec.file, node.rec.line, node.rec.source_line, "");
-                    stats.written.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-            DedupeRecord next;
-            if (readers[node.reader].next(next)) pq.push(MergeNode{std::move(next), node.reader});
-        }
-        return writer.close_and_commit(error_message);
+        chunks_.erase(chunks_.begin(), end);
+        chunks_.emplace(id, SortedChunk{bytes, depth});
+        for (const auto& p : group) fs::remove(p);
     }
 
     void write_summary(const Stats& stats, size_t file_count, uint64_t unique_total, size_t final_chunks, size_t merge_passes) {
         if (args_.no_summary || args_.summary.empty()) return;
         std::ofstream s(args_.summary, std::ios::binary | std::ios::trunc);
-        if (!s) return;
+        if (!s) throw std::runtime_error("Cannot open summary: " + args_.summary);
         double elapsed = elapsed_seconds();
         s << "{\n"
           << "  \"version\": \"" << APP_VERSION << "\",\n"
@@ -1562,15 +1539,17 @@ private:
           << "  \"duplicates_removed\": " << stats.duplicates.load() << ",\n"
           << "  \"elapsed_seconds\": " << std::fixed << std::setprecision(3) << elapsed << "\n"
           << "}\n";
+        s.close();
+        if (!s) throw std::runtime_error("Cannot write summary: " + args_.summary);
     }
 
     Args args_;
     fs::path temp_root_;
-    std::vector<fs::path> chunk_paths_;
+    CheckpointDir checkpoint_;
+    std::map<uint64_t, SortedChunk> chunks_;
     std::mutex chunk_mutex_;
     std::mutex error_mutex_;
-    std::atomic<uint64_t> chunk_counter_{0};
-    std::atomic<uint64_t> chunks_written_{0};
+    std::atomic<uint64_t> next_id_{0};
     std::atomic<bool> fatal_{false};
     std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
 };
@@ -1653,9 +1632,10 @@ static void print_help() {
       --max-filesize SIZE     跳过大文件，如 200M, 1G
       --limit N               最多写出 N 条唯一结果
       --memory SIZE           dedupe 模式内存上限，默认 512M，超过就落盘外部排序
+      --resume                独立去重保存断点；中断后重跑相同命令继续
       --temp-dir DIR          dedupe 模式临时 chunk 目录
       --merge-fan-in N        dedupe 模式每轮最多合并 chunk 数，默认 256
-      --threads N             线程数，默认 CPU 核数
+      --threads N             线程数，scan 默认 CPU 核数，dedupe 默认 1
       --summary FILE          写 summary JSON
       --quiet                 静默输出
       --dedupe-only           独立目录去重模式，不进入 CLI/GUI，不需要关键词
@@ -1736,6 +1716,7 @@ static bool parse_dedupe_args(int argc, char** argv, int start, Args& args, std:
         else if (a == "--exclude") args.exclude_globs.push_back(need(a.c_str()));
         else if (a == "--max-filesize") args.max_filesize = parse_size(need(a.c_str()));
         else if (a == "--memory" || a == "--dedupe-memory" || a == "--chunk-size") args.dedupe_chunk_bytes = parse_memory_size_or_mb(need(a.c_str()));
+        else if (a == "--resume") args.resume = true;
         else if (a == "--temp-dir") args.temp_dir = need(a.c_str());
         else if (a == "--merge-fan-in") args.merge_fan_in = static_cast<size_t>(std::stoull(need(a.c_str())));
         else if (a == "--limit") args.limit = static_cast<size_t>(std::stoull(need(a.c_str())));
@@ -1902,12 +1883,13 @@ static int run_interactive_dedupe() {
     std::string memory_cap = prompt_line("去重内存上限，超过就落盘排序，例如 256M/512M/1G", "512M");
     if (!memory_cap.empty()) args.dedupe_chunk_bytes = parse_memory_size_or_mb(memory_cap);
 
+    args.resume = prompt_bool("保存去重断点，中断后使用相同设置继续", true);
     args.temp_dir = prompt_line("临时目录，空=输出目录或系统临时目录", "");
 
     std::string fanin = prompt_line("每轮最多合并 chunk 数 merge-fan-in", "256");
     try { args.merge_fan_in = static_cast<size_t>(std::stoull(fanin)); } catch (...) { args.merge_fan_in = 256; }
 
-    std::string threads = prompt_line("线程数，0=CPU 核数", "0");
+    std::string threads = prompt_line("线程数，0=单线程", "0");
     try { args.threads = static_cast<unsigned>(std::stoul(threads)); } catch (...) { args.threads = 0; }
 
     std::string limit = prompt_line("最多写出条数，0=不限；注意仍会先读取并完成去重", "0");
@@ -2202,6 +2184,11 @@ static int run_start_menu() {
 }
 
 static int self_test() {
+    if (normalize_field_for_output("  part  A ") != "part  A" ||
+        normalize_field_for_output("\xEF\xBB\xBF\tpart\r\nA\xE2\x80\x8B") != "part A") {
+        std::cerr << "field normalization failed\n";
+        return 1;
+    }
     struct Case { std::string line; std::string a,b,c; std::string mode; };
     std::vector<Case> cases = {
         {"https://example.test/path:user1:pass1", "https://example.test/path", "user1", "pass1", "urlpath"},

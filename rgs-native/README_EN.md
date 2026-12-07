@@ -25,8 +25,8 @@ The `A` field may be a URL. The parser understands `https://` and common URL por
 ## Features
 
 - **No Python**: one native C++20 executable.
-- **No SQLite**: de-duplication uses an in-memory set for speed.
-- **Interactive launcher by default**: run `rgs` and choose CLI or GUI.
+- Searches de-duplicate matches in memory. Standalone directory de-duplication uses an external merge sort.
+- Run `rgs` to choose interactive search, standalone de-duplication, or the browser GUI.
 - **Interactive CLI wizard**: Chinese prompts for fast local scanning.
 - **Browser GUI**: starts a local `127.0.0.1` web interface.
 - **Parse and search on the fly**: no intermediate JSONL or full-result buffering.
@@ -90,7 +90,8 @@ Menu:
 
 ```text
 1) Interactive fast CLI
-2) Browser GUI
+2) Standalone de-duplication
+3) Browser GUI
 q) Quit
 ```
 
@@ -264,12 +265,30 @@ Summary output is off by default to reduce extra I/O. Enable it with:
 | `--exclude` | exclude glob or path fragment, repeatable |
 | `--max-filesize` | skip large files such as `200M`, `1G` |
 | `--limit` | write at most N unique rows |
-| `--threads` | thread count; defaults to CPU cores |
+| `--threads` | worker count, defaults to the CPU core count for search and one for standalone de-duplication |
+| `--resume` | save and reuse checkpoints for standalone de-duplication |
+| `--temp-dir DIR` | parent directory for standalone sort chunks and checkpoints |
 | `--summary` | write summary JSON |
 | `--quiet` | quiet mode |
 | `--self-test` | run built-in tests |
 
 ---
+
+## Standalone de-duplication and resume
+
+The `dedupe` command parses matching files into A/B/C records, sorts them in chunks on disk, then merges the chunks in A, B, C order. It emits one record per distinct triple. The `--memory` option sets the target sort buffer size and defaults to `512M`.
+
+Choose option `2` in the menu or run `./rgs dedupe` for the interactive wizard, which enables checkpoints by default. In scripts, pass `--resume` on the first run.
+
+```bash
+./rgs dedupe -p ./data -o deduped.txt --glob "*.txt" --resume
+```
+
+After an interruption, run the same command from the same working directory. The job reuses committed scan chunks and completed intermediate merge groups. If interrupted during final output, it restarts the final merge from the saved chunks. Keep the input file list, contents, modification times, and command options unchanged between runs.
+
+Checkpoints live beside the output file, in `deduped.txt.rgs-resume/` for this example. To use a different disk, specify the same `--temp-dir DIR` on both runs. This places the checkpoint in `DIR/deduped.txt.rgs-resume/`. The job removes its chunks and checkpoint files after success.
+
+If you place `--temp-dir` outside the output directory, killing the process during final output can leave a `deduped.txt.tmp.*` file beside the output. You can delete this temporary output after the process exits. The next run uses the checkpoint directory.
 
 ## Parser modes
 
