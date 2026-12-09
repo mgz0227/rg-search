@@ -276,7 +276,9 @@ Summary output is off by default to reduce extra I/O. Enable it with:
 
 ## Standalone de-duplication and resume
 
-The `dedupe` command parses matching files into A/B/C records, sorts them in chunks on disk, then merges the chunks in A, B, C order. It emits one record per distinct triple. The `--memory` option sets the target sort buffer size and defaults to `512M`.
+The `dedupe` command parses matching files into A/B/C records, sorts them in chunks on disk, then merges the chunks in A, B, C order. It emits one record per distinct triple. The `--memory` option sets the target sort buffer size and defaults to `512M`. All workers share this budget. The scanner and merge readers use bounded sequential buffers. Very long individual lines, the current record from each merge input, and output buffers require additional memory.
+
+Progress goes to stderr every five seconds and at phase changes. The scanner reports bytes, files, chunks, and the number of workers sorting or spilling. Intermediate merges report each group separately. Final output reports the percentage of serialized chunk input consumed, rows and bytes produced, average write speed, and estimated time remaining. Use `--quiet` to suppress progress.
 
 Choose option `2` in the menu or run `./rgs dedupe` for the interactive wizard, which enables checkpoints by default. In scripts, pass `--resume` on the first run.
 

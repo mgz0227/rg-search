@@ -17,6 +17,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <mutex>
 #include <map>
@@ -651,6 +652,7 @@ public:
     explicit Writer(const Args& args) : args_(args), final_path_(args.output) {}
     ~Writer() {
         if (!committed_ && !tmp_path_.empty()) {
+            if (fp_.is_open()) fp_.close();
             std::error_code ec;
             fs::remove(tmp_path_, ec);
         }
@@ -664,10 +666,9 @@ public:
         tmp_path_ = staging_path.empty() ? make_temp_output_path(final_path_) : staging_path;
         fp_.open(tmp_path_, std::ios::binary | std::ios::trunc);
         if (!fp_) return false;
+        batch_.reserve(batch_bytes);
         if (args_.format == "csv") {
-            fp_ << "\xEF\xBB\xBF";
-            if (args_.columns == "full") fp_ << "A,B,C,file,line,source_line,matches\n";
-            else fp_ << "A,B,C\n";
+            append({"\xEF\xBB\xBF", args_.columns == "full" ? "A,B,C,file,line,source_line,matches\n" : "A,B,C\n"});
         }
         return true;
     }
@@ -675,30 +676,32 @@ public:
     void write(const TripleView& t, std::string_view file, uint64_t line_no, std::string_view source_line, const std::string& matches) {
         if (args_.format == "csv") {
             if (args_.columns == "full") {
-                fp_ << csv_escape(t.a) << ',' << csv_escape(t.b) << ',' << csv_escape(t.c) << ','
-                    << csv_escape(file) << ',' << line_no << ',' << csv_escape(source_line) << ',' << csv_escape(matches) << '\n';
+                append({csv_escape(t.a), ",", csv_escape(t.b), ",", csv_escape(t.c), ",", csv_escape(file),
+                        ",", std::to_string(line_no), ",", csv_escape(source_line), ",", csv_escape(matches), "\n"});
             } else {
-                fp_ << csv_escape(t.a) << ',' << csv_escape(t.b) << ',' << csv_escape(t.c) << '\n';
+                append({csv_escape(t.a), ",", csv_escape(t.b), ",", csv_escape(t.c), "\n"});
             }
         } else if (args_.format == "jsonl") {
             if (args_.columns == "full") {
-                fp_ << "{\"A\":\"" << json_escape(t.a) << "\",\"B\":\"" << json_escape(t.b)
-                    << "\",\"C\":\"" << json_escape(t.c) << "\",\"file\":\"" << json_escape(file)
-                    << "\",\"line\":" << line_no << ",\"source_line\":\"" << json_escape(source_line)
-                    << "\",\"matches\":\"" << json_escape(matches) << "\"}\n";
+                append({"{\"A\":\"", json_escape(t.a), "\",\"B\":\"", json_escape(t.b),
+                        "\",\"C\":\"", json_escape(t.c), "\",\"file\":\"", json_escape(file),
+                        "\",\"line\":", std::to_string(line_no), ",\"source_line\":\"", json_escape(source_line),
+                        "\",\"matches\":\"", json_escape(matches), "\"}\n"});
             } else {
-                fp_ << "{\"A\":\"" << json_escape(t.a) << "\",\"B\":\"" << json_escape(t.b)
-                    << "\",\"C\":\"" << json_escape(t.c) << "\"}\n";
+                append({"{\"A\":\"", json_escape(t.a), "\",\"B\":\"", json_escape(t.b),
+                        "\",\"C\":\"", json_escape(t.c), "\"}\n"});
             }
         } else {
             // Both callers supply normalized fields, including whitespace and line endings.
-            fp_ << t.a << ':' << t.b << ':' << t.c << '\n';
+            append({t.a, ":", t.b, ":", t.c, "\n"});
         }
     }
 
     bool good() const { return static_cast<bool>(fp_); }
+    uint64_t output_size() const { return submitted_bytes_ + batch_.size(); }
 
     bool close_and_commit(std::string* error_message = nullptr) {
+        flush_batch();
         fp_.flush();
         if (!fp_) {
             if (error_message) *error_message = "Failed while writing temporary output: " + tmp_path_.generic_string();
@@ -721,10 +724,34 @@ public:
     }
 
 private:
+    static constexpr size_t batch_bytes = 1U << 20;
+
+    void flush_batch() {
+        if (!batch_.empty()) {
+            fp_.write(batch_.data(), static_cast<std::streamsize>(batch_.size()));
+            submitted_bytes_ += batch_.size();
+            batch_.clear();
+        }
+    }
+
+    void append(std::initializer_list<std::string_view> parts) {
+        for (auto part : parts) {
+            if (part.size() > batch_bytes - batch_.size()) flush_batch();
+            if (part.size() >= batch_bytes) {
+                fp_.write(part.data(), static_cast<std::streamsize>(part.size()));
+                submitted_bytes_ += part.size();
+            } else {
+                batch_.append(part);
+            }
+        }
+    }
+
     const Args& args_;
     fs::path final_path_;
     fs::path tmp_path_;
     std::ofstream fp_;
+    std::string batch_;
+    uint64_t submitted_bytes_ = 0;
     bool committed_ = false;
 };
 
@@ -1070,8 +1097,9 @@ static constexpr auto dedupe_record_equal_abc = [](const auto& x, const auto& y)
     return x.a == y.a && x.b == y.b && x.c == y.c;
 };
 
-static size_t approx_record_memory(const DedupeRecord& r) {
-    return sizeof(DedupeRecord) + r.a.size() + r.b.size() + r.c.size() + r.file.size() + r.source_line.size();
+static size_t string_heap_bytes(const std::string& field) {
+    // Short strings live inside the record. Allow for capacity, terminator and heap bookkeeping.
+    return field.capacity() <= std::string{}.capacity() ? 0 : field.capacity() + 1 + 2 * sizeof(void*);
 }
 
 static bool write_u64_le_stream(std::ofstream& out, uint64_t value) {
@@ -1107,76 +1135,130 @@ struct ChunkRow : TripleView {
 
 class ChunkReader {
 public:
-    void open(const fs::path& path) {
+    void open(const fs::path& path, size_t window) {
         path_ = path;
-        if (!mapping_.open_file(path)) throw std::runtime_error("Cannot map chunk: " + path.generic_string());
-        remaining_ = std::string_view(mapping_.data(), mapping_.size());
+        in_.open(path, std::ios::binary | std::ios::ate);
+        const std::streamoff size = in_.tellg();
+        if (size <= 0 || !in_.seekg(0)) throw std::runtime_error("Cannot read chunk: " + path.generic_string());
+        unread_ = static_cast<uint64_t>(size);
+        window_ = static_cast<size_t>(std::min<uint64_t>(size, window));
     }
 
     bool next(bool full_columns) {
-        if (remaining_.empty()) return false;
-        row.a = read_string();
-        row.b = read_string();
-        row.c = read_string();
+        if (available_.empty() && !unread_) return false;
+        size_t pos = 0;
+        const auto a = field(pos), b = field(pos), c = field(pos);
+        Slice file{}, source{};
         if (full_columns) {
-            row.file = read_string();
-            row.line = read_u64();
-            row.source_line = read_string();
+            file = field(pos);
+            row.line = read_u64(pos);
+            source = field(pos);
         }
+        ensure(pos);
+        // Refill may relocate the buffer. Resolve offsets only after the entire row fits.
+        auto view = [&](Slice s) { return available_.substr(s.offset, s.size); };
+        row.a = view(a);
+        row.b = view(b);
+        row.c = view(c);
+        row.file = view(file);
+        row.source_line = view(source);
+        available_.remove_prefix(pos);
+        row_bytes = pos;
         return true;
     }
 
     ChunkRow row;
+    size_t row_bytes = 0;
 private:
-    uint64_t read_u64() {
-        if (remaining_.size() < 8) throw std::runtime_error("Truncated chunk: " + path_.generic_string());
+    struct Slice { size_t offset, size; };
+
+    [[noreturn]] void truncated() const { throw std::runtime_error("Truncated chunk: " + path_.generic_string()); }
+
+    void ensure(size_t n) {
+        const size_t kept = available_.size();
+        if (n <= kept) return;
+        if (n - kept > unread_) truncated();
+        const size_t target = std::max(window_, n);
+        if (buffer_.size() != target) {
+            std::vector<char> next(target);
+            if (kept) std::memcpy(next.data(), available_.data(), kept);
+            buffer_.swap(next);
+        } else if (kept && available_.data() != buffer_.data()) {
+            std::memmove(buffer_.data(), available_.data(), kept);
+        }
+        const size_t count = static_cast<size_t>(std::min<uint64_t>(target - kept, unread_));
+        if (!in_.read(buffer_.data() + kept, static_cast<std::streamsize>(count))) truncated();
+        unread_ -= count;
+        available_ = std::string_view(buffer_.data(), kept + count);
+    }
+
+    uint64_t read_u64(size_t& pos) {
+        if (pos > SIZE_MAX - 8) truncated();
+        ensure(pos + 8);
         uint64_t value = 0;
         for (size_t i = 0; i < 8; ++i) {
-            value |= static_cast<uint64_t>(static_cast<unsigned char>(remaining_[i])) << (i * 8);
+            value |= static_cast<uint64_t>(static_cast<unsigned char>(available_[pos + i])) << (i * 8);
         }
-        remaining_.remove_prefix(8);
+        pos += 8;
         return value;
     }
 
-    std::string_view read_string() {
-        uint64_t n = read_u64();
-        if (n > remaining_.size()) throw std::runtime_error("Truncated chunk: " + path_.generic_string());
-        auto field = remaining_.substr(0, static_cast<size_t>(n));
-        remaining_.remove_prefix(field.size());
-        return field;
+    Slice field(size_t& pos) {
+        const uint64_t n = read_u64(pos);
+        if (n > SIZE_MAX - pos) truncated();
+        Slice result{pos, static_cast<size_t>(n)};
+        pos += result.size;
+        return result;
     }
 
     fs::path path_;
-    MappedFile mapping_;
-    std::string_view remaining_;
+    std::ifstream in_;
+    std::vector<char> buffer_;
+    std::string_view available_;
+    size_t window_ = 0;
+    uint64_t unread_ = 0;
 };
 
 template<class Emit>
-static uint64_t merge_sorted_chunks(const std::vector<fs::path>& group, bool full_columns, Emit emit) {
+static uint64_t merge_sorted_chunks(const std::vector<fs::path>& group, bool full_columns, size_t memory,
+                                    Emit emit, const std::function<void(uint64_t)>& progress = {}) {
+    if (group.empty()) return 0;
+    const size_t window = std::min<size_t>(64 * 1024, memory / 2 / group.size());
     std::vector<ChunkReader> readers(group.size());
     auto greater = [&](size_t x, size_t y) { return dedupe_record_less(readers[y].row, readers[x].row); };
     std::priority_queue<size_t, std::vector<size_t>, decltype(greater)> heap(greater);
     for (size_t i = 0; i < readers.size(); ++i) {
-        readers[i].open(group[i]);
+        readers[i].open(group[i], window);
         if (readers[i].next(full_columns)) heap.push(i);
     }
-    std::optional<TripleView> previous;
-    uint64_t unique = 0;
+    OwnedTriple previous;
+    uint64_t unique = 0, pending_bytes = 0;
     while (!heap.empty()) {
         size_t i = heap.top();
         heap.pop();
         const auto& row = readers[i].row;
-        if (!previous || !dedupe_record_equal_abc(*previous, row)) {
+        if (!unique || !dedupe_record_equal_abc(previous, row)) {
             emit(row);
-            previous = row.view();
+            previous.a = row.a;
+            previous.b = row.b;
+            previous.c = row.c;
             ++unique;
+        }
+        if (progress) {
+            pending_bytes += readers[i].row_bytes;
+            if (pending_bytes >= (1u << 20)) {
+                progress(pending_bytes);
+                pending_bytes = 0;
+            }
         }
         if (readers[i].next(full_columns)) heap.push(i);
     }
+    if (pending_bytes) progress(pending_bytes);
     return unique;
 }
 
 #include "dedupe_checkpoint.h"
+#include "dedupe_progress.h"
 
 class DirectoryDeduper {
 public:
@@ -1196,16 +1278,29 @@ private:
     bool run_job(Stats& stats, std::string* error_message) {
         start_ = std::chrono::steady_clock::now();
         if (args_.threads == 0) args_.threads = 1;
+        if (!args_.quiet) progress_.start();
+        progress_.phase("枚举输入文件");
         if (!validate(error_message) || !prepare_temp_dir(error_message)) return false;
 
         auto files = collect_files(stats);
         if (files.empty()) throw std::runtime_error("No input files matched the filters.");
         const size_t lanes = std::min<size_t>(args_.threads, files.size());
-        const size_t cap = std::max<size_t>(8ULL << 20, args_.dedupe_chunk_bytes / lanes);
+        // Logical lanes are part of existing checkpoints. Limit simultaneous workers independently.
+        const size_t active = std::min(lanes, std::max<size_t>(1, args_.dedupe_chunk_bytes / (8ULL << 20)));
+        const size_t cap = args_.dedupe_chunk_bytes / active;
+        uint64_t input_bytes = 0;
+        if (!args_.quiet) {
+            for (const auto& p : files) {
+                std::error_code ec;
+                auto bytes = fs::file_size(p, ec);
+                if (!ec) input_bytes += bytes;
+            }
+        }
         std::vector<ScanCursor> cursors(lanes);
         for (size_t i = 0; i < lanes; ++i) cursors[i].file = i;
         std::string snapshot;
         if (args_.resume) {
+            progress_.phase("校验断点");
             std::sort(files.begin(), files.end());
             snapshot = input_snapshot(args_, files);
             next_id_ = restore_checkpoint(temp_root_, snapshot, files, cursors, chunks_);
@@ -1213,22 +1308,33 @@ private:
                 std::cerr << "Resuming dedupe: sorted chunks=" << chunks_.size() << "\n";
         }
 
-        std::atomic<size_t> next_file{lanes};
-        std::vector<std::jthread> workers;
+        uint64_t scanned = 0, finished_files = 0;
         for (size_t i = 0; i < lanes; ++i) {
-            workers.emplace_back([&, i] {
+            scanned += cursors[i].bytes + cursors[i].offset;
+            finished_files += (cursors[i].file - i) / lanes;
+        }
+        progress_.files = finished_files;
+        progress_.chunks = chunks_.size();
+        progress_.phase("扫描", input_bytes, scanned);
+        std::atomic<size_t> next_lane{0}, next_file{lanes};
+        std::vector<std::jthread> workers;
+        for (size_t w = 0; w < active; ++w) {
+            workers.emplace_back([&] {
                 try {
-                    auto& cursor = cursors[i];
-                    std::vector<DedupeRecord> rows;
-                    size_t memory = 0, since_checkpoint = 0;
-                    bool advanced = false;
-                    while (cursor.file < files.size() && !fatal_.load()) {
-                        scan_file(files[cursor.file], i, cursor, rows, memory, since_checkpoint, cap, stats);
-                        cursor.file = args_.resume ? cursor.file + lanes : next_file.fetch_add(1);
-                        cursor.offset = cursor.line = 0;
-                        advanced = true;
+                    for (size_t lane = next_lane++; lane < lanes && !fatal_.load(); lane = next_lane++) {
+                        auto& cursor = cursors[lane];
+                        std::vector<DedupeRecord> rows;
+                        size_t heap_bytes = 0, since_checkpoint = 0;
+                        bool advanced = false;
+                        while (cursor.file < files.size() && !fatal_.load()) {
+                            scan_file(files[cursor.file], lane, cursor, rows, heap_bytes, since_checkpoint, cap, stats);
+                            cursor.file = args_.resume ? cursor.file + lanes : next_file.fetch_add(1);
+                            cursor.offset = cursor.line = 0;
+                            ++progress_.files;
+                            advanced = true;
+                        }
+                        if (advanced && !fatal_.load()) flush_chunk(lane, cursor, rows, heap_bytes);
                     }
-                    if (advanced && !fatal_.load()) flush_chunk(i, cursor, rows, memory);
                 } catch (const std::exception& e) {
                     set_fatal(e.what(), error_message);
                 }
@@ -1244,11 +1350,15 @@ private:
             stats.field_hits += c.parsed;
         }
 
-        while (chunks_.size() > args_.merge_fan_in) merge_group();
+        const size_t fan_in = effective_merge_fan_in();
+        const size_t groups = chunks_.size() < 2 ? 0 : (chunks_.size() - 2) / (fan_in - 1);
+        for (size_t i = 0; i < groups; ++i) merge_group(i + 1, groups, fan_in);
         size_t depth = 0;
+        uint64_t final_bytes = 0;
         std::vector<fs::path> final_chunks;
         for (auto [id, chunk] : chunks_) {
             final_chunks.push_back(chunk_path(temp_root_, id));
+            final_bytes += chunk.bytes;
             depth = std::max(depth, chunk.depth);
         }
         Writer writer(args_);
@@ -1256,20 +1366,33 @@ private:
         const bool local_checkpoint = args_.resume && same_path_key(fs::absolute(temp_root_).parent_path(), output_parent);
         if (!writer.open(local_checkpoint ? temp_root_ / "result.part" : fs::path{}))
             throw std::runtime_error("Cannot open output: " + args_.output);
+        progress_.phase("最终回写", final_bytes);
         uint64_t written = 0;
-        const auto unique = merge_sorted_chunks(final_chunks, args_.columns == "full", [&](const auto& r) {
+        const auto unique = merge_sorted_chunks(final_chunks, args_.columns == "full", args_.dedupe_chunk_bytes, [&](const auto& r) {
             if (!args_.limit || written < args_.limit) {
                 writer.write(r.view(), r.file, r.line, r.source_line, "");
                 ++written;
             }
+        }, [&](uint64_t delta) {
+            if (!writer.good()) throw std::runtime_error("Failed writing output: " + args_.output);
+            progress_.done += delta;
+            progress_.written = written;
+            progress_.output_bytes = writer.output_size();
         });
+        progress_.written = written;
+        progress_.output_bytes = writer.output_size();
+        progress_.phase("校验输入并提交输出");
         if (args_.resume && snapshot != input_snapshot(args_, files))
             throw std::runtime_error("Input files changed during dedupe; output was not published.");
         if (!writer.close_and_commit(error_message)) return false;
         stats.written = written;
         stats.duplicates = stats.parsed_triples.load() - unique;
         write_summary(stats, files.size(), unique, final_chunks.size(), depth);
-        if (args_.resume) checkpoint_.finish();
+        if (args_.resume) {
+            progress_.phase("清理断点");
+            checkpoint_.finish();
+        }
+        progress_.phase("完成");
         return true;
     }
 
@@ -1388,6 +1511,7 @@ private:
             if (!ec && sz > args_.max_filesize) return;
         }
         files.push_back(p);
+        progress_.matched = files.size();
     }
 
     void set_fatal(const std::string& msg, std::string* error_message) {
@@ -1400,30 +1524,30 @@ private:
 
     void scan_file(const fs::path& path, size_t lane, ScanCursor& cursor, std::vector<DedupeRecord>& rows,
                    size_t& memory, size_t& since_checkpoint, size_t cap, Stats& stats) {
-        MappedFile mf;
-        if (!mf.open_file(path)) {
-            if (args_.resume) {
-                if (fs::file_size(path) != 0) throw std::runtime_error("Cannot map input: " + path.string());
-            } else stats.errors.fetch_add(1);
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) {
+            if (args_.resume) throw std::runtime_error("Cannot open input: " + path.string());
+            stats.errors.fetch_add(1);
             return;
         }
-        const auto size = mf.size();
-        const auto* base = mf.data();
-        size_t pos = cursor.offset;
+        const auto end = in.tellg();
+        if (end < 0) throw std::runtime_error("Cannot determine input size: " + path.string());
+        const auto size = static_cast<uint64_t>(end);
+        if (cursor.offset > size) throw std::runtime_error("Input shortened: " + path.string());
+        if (!size) return;
+        in.seekg(static_cast<std::streamoff>(cursor.offset));
+        if (!in) throw std::runtime_error("Cannot seek input: " + path.string());
         const bool full = args_.columns == "full";
         const std::string file = full ? path.generic_string() : "";
-        while (pos < size && !fatal_.load(std::memory_order_relaxed)) {
-            const char* start = base + pos;
-            const auto* nl = static_cast<const char*>(std::memchr(start, '\n', size - pos));
-            const size_t end = nl ? static_cast<size_t>(nl - base) : size;
-            std::string_view line(start, end - pos);
+        auto consume = [&](std::string_view line, bool newline) {
+            const size_t consumed = line.size() + newline;
             if (line.ends_with('\r')) line.remove_suffix(1);
-            pos = end + (nl != nullptr);
             ++cursor.line;
             ++cursor.lines;
             if (auto parsed = parse_triple(line, args_.parse_mode)) {
                 auto fields = normalize_triple_for_output(*parsed);
                 if (!fields.a.empty() && !fields.b.empty()) {
+                    if (rows.size() == rows.capacity()) rows.reserve(rows.empty() ? 1 : rows.size() * 2);
                     auto& r = rows.emplace_back();
                     r.a = std::move(fields.a);
                     r.b = std::move(fields.b);
@@ -1433,17 +1557,47 @@ private:
                         r.line = cursor.line;
                         r.source_line = line;
                     }
-                    memory += approx_record_memory(r);
+                    memory += string_heap_bytes(r.a) + string_heap_bytes(r.b) + string_heap_bytes(r.c);
+                    if (full) memory += string_heap_bytes(r.file) + string_heap_bytes(r.source_line);
                     ++cursor.parsed;
                 }
             }
-            since_checkpoint += pos - cursor.offset;
-            cursor.offset = pos;
-            if (memory >= cap || (args_.resume && since_checkpoint >= cap)) {
+            since_checkpoint += consumed;
+            cursor.offset += consumed;
+            const size_t storage = rows.capacity() * sizeof(DedupeRecord);
+            // reserve(2*N) temporarily needs both the old N slots and the new 2*N slots.
+            const bool growth_would_exceed_cap = rows.size() == rows.capacity() && storage > (cap - std::min(cap, memory)) / 3;
+            if (growth_would_exceed_cap || memory + storage >= cap || (args_.resume && since_checkpoint >= cap)) {
                 flush_chunk(lane, cursor, rows, memory);
                 since_checkpoint = 0;
             }
+        };
+        std::vector<char> buffer(std::min<uint64_t>(256 * 1024, size));
+        std::string partial;
+        uint64_t remaining = size - cursor.offset;
+        while (remaining && !fatal_.load(std::memory_order_relaxed)) {
+            const auto n = static_cast<size_t>(std::min<uint64_t>(remaining, buffer.size()));
+            if (!in.read(buffer.data(), n)) throw std::runtime_error("Cannot read input: " + path.string());
+            remaining -= n;
+            std::string_view block(buffer.data(), n);
+            while (!block.empty()) {
+                const size_t nl = block.find('\n');
+                if (nl == block.npos) {
+                    partial.append(block);
+                    break;
+                }
+                if (partial.empty()) consume(block.substr(0, nl), true);
+                else {
+                    partial.append(block.substr(0, nl));
+                    consume(partial, true);
+                    if (partial.capacity() > buffer.size()) std::string().swap(partial);
+                    else partial.clear();
+                }
+                block.remove_prefix(nl + 1);
+            }
+            progress_.done += n;
         }
+        if (!partial.empty() && !fatal_.load()) consume(partial, false);
         ++cursor.files;
         cursor.bytes += size;
     }
@@ -1453,7 +1607,10 @@ private:
         const uint64_t id = next_id_.fetch_add(1);
         uint64_t size = 0;
         if (!rows.empty()) {
+            ++progress_.sorting;
             std::sort(rows.begin(), rows.end(), dedupe_record_less);
+            --progress_.sorting;
+            ++progress_.spilling;
             auto path = chunk_path(temp_root_, id);
             std::ofstream out(path, std::ios::binary | std::ios::trunc);
             out.exceptions(std::ios::failbit | std::ios::badbit);
@@ -1466,7 +1623,8 @@ private:
             }
             size = static_cast<uint64_t>(out.tellp());
             out.close();
-            rows.clear();
+            std::vector<DedupeRecord>().swap(rows);
+            --progress_.spilling;
             memory = 0;
         }
         if (args_.resume) {
@@ -1479,18 +1637,30 @@ private:
         if (size) {
             std::lock_guard<std::mutex> lock(chunk_mutex_);
             chunks_.emplace(id, SortedChunk{size, 0});
-            if (!args_.quiet && chunks_.size() % 50 == 0)
-                std::cerr << "dedupe chunks=" << chunks_.size() << "\n";
+            progress_.chunks = chunks_.size();
         }
     }
 
-    void merge_group() {
+    size_t effective_merge_fan_in() const {
+#ifdef _WIN32
+        const long limit = _getmaxstdio();
+#else
+        const long limit = ::sysconf(_SC_OPEN_MAX);
+#endif
+        // Leave file slots for standard streams, output, and runtime-owned files.
+        if (limit < 0) return args_.merge_fan_in;
+        return std::min(args_.merge_fan_in, static_cast<size_t>(std::max(2L, limit - 8)));
+    }
+
+    void merge_group(size_t number, size_t groups, size_t fan_in) {
         std::vector<fs::path> group;
         std::ostringstream inputs;
         size_t depth = 0;
+        uint64_t total = 0;
         auto end = chunks_.begin();
-        for (size_t i = 0; i < args_.merge_fan_in; ++i, ++end) {
+        for (size_t i = 0; i < fan_in; ++i, ++end) {
             group.push_back(chunk_path(temp_root_, end->first));
+            total += end->second.bytes;
             inputs << ' ' << end->first;
             depth = std::max(depth, end->second.depth + 1);
         }
@@ -1499,7 +1669,10 @@ private:
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out.exceptions(std::ios::badbit | std::ios::failbit);
         const bool full = args_.columns == "full";
-        merge_sorted_chunks(group, full, [&](const auto& r) { write_record_stream(out, r, full); });
+        progress_.phase("中间归并 " + std::to_string(number) + "/" + std::to_string(groups), total);
+        merge_sorted_chunks(group, full, args_.dedupe_chunk_bytes,
+            [&](const auto& r) { write_record_stream(out, r, full); },
+            [&](uint64_t delta) { progress_.done += delta; });
         const auto bytes = static_cast<uint64_t>(out.tellp());
         out.close();
         if (args_.resume) {
@@ -1546,6 +1719,7 @@ private:
     Args args_;
     fs::path temp_root_;
     CheckpointDir checkpoint_;
+    DedupeProgress progress_;
     std::map<uint64_t, SortedChunk> chunks_;
     std::mutex chunk_mutex_;
     std::mutex error_mutex_;
@@ -1631,13 +1805,13 @@ static void print_help() {
       --exclude PATTERN       排除 glob/目录片段，可重复
       --max-filesize SIZE     跳过大文件，如 200M, 1G
       --limit N               最多写出 N 条唯一结果
-      --memory SIZE           dedupe 模式内存上限，默认 512M，超过就落盘外部排序
+      --memory SIZE           独立去重的排序总预算，所有线程共享，默认 512M
       --resume                独立去重保存断点；中断后重跑相同命令继续
       --temp-dir DIR          dedupe 模式临时 chunk 目录
       --merge-fan-in N        dedupe 模式每轮最多合并 chunk 数，默认 256
       --threads N             线程数，scan 默认 CPU 核数，dedupe 默认 1
       --summary FILE          写 summary JSON
-      --quiet                 静默输出
+      --quiet                 静默输出（独立去重默认每 5 秒显示阶段进度）
       --dedupe-only           独立目录去重模式，不进入 CLI/GUI，不需要关键词
       --self-test             运行内置测试
 
@@ -1880,7 +2054,7 @@ static int run_interactive_dedupe() {
     std::string max_size = prompt_line("跳过大文件 max-filesize，例如 200M/1G，空=不限", "");
     if (!max_size.empty()) args.max_filesize = parse_size(max_size);
 
-    std::string memory_cap = prompt_line("去重内存上限，超过就落盘排序，例如 256M/512M/1G", "512M");
+    std::string memory_cap = prompt_line("去重排序总预算，线程共享，超过就落盘，例如 256M/512M/1G", "512M");
     if (!memory_cap.empty()) args.dedupe_chunk_bytes = parse_memory_size_or_mb(memory_cap);
 
     args.resume = prompt_bool("保存去重断点，中断后使用相同设置继续", true);
@@ -2301,6 +2475,7 @@ static int self_test() {
     // A -> B -> C and remove exact A/B/C duplicates.
     fs::path d1 = tmp / "dedupe_1.txt";
     fs::path d2 = tmp / "dedupe_2.txt";
+    const std::string large_field((1U << 20) + 1, 'w');
     {
         std::ofstream f1(d1, std::ios::binary);
         f1 << "https://z.test/:bob:3\n";
@@ -2309,6 +2484,7 @@ static int self_test() {
         std::ofstream f2(d2, std::ios::binary);
         f2 << "https://a.test/:alice:2\n";
         f2 << "https://a.test/:alice:1\n";
+        f2 << "https://c.test/:writer:" << large_field << '\n';
     }
     Args da;
     da.dedupe_only = true;
@@ -2325,16 +2501,40 @@ static int self_test() {
     Stats dst;
     std::string derr;
     DirectoryDeduper dd(da);
-    if (!dd.run(dst, &derr) || dst.written.load() != 3 || dst.duplicates.load() != 2) {
+    if (!dd.run(dst, &derr) || dst.written.load() != 4 || dst.duplicates.load() != 2) {
         std::cerr << "standalone dedupe failed: " << derr << " written=" << dst.written.load()
                   << " dup=" << dst.duplicates.load() << "\n";
         return 1;
     }
     std::ifstream din(da.output, std::ios::binary);
     std::string dcontent((std::istreambuf_iterator<char>(din)), {});
-    std::string expected_order = "https://a.test/:alice:1\nhttps://a.test/:alice:2\nhttps://z.test/:bob:3\n";
+    std::string expected_order = "https://a.test/:alice:1\nhttps://a.test/:alice:2\nhttps://c.test/:writer:"
+                               + large_field + "\nhttps://z.test/:bob:3\n";
     if (dcontent != expected_order) {
-        std::cerr << "standalone dedupe order/content failed\n" << dcontent;
+        std::cerr << "standalone dedupe order/content failed\n";
+        return 1;
+    }
+
+    const std::string long_field(257, 'x');
+    const std::vector<fs::path> parts{tmp / "left.bin", tmp / "right.bin"};
+    for (size_t i = 0; i < parts.size(); ++i) {
+        std::ofstream part(parts[i], std::ios::binary);
+        for (const std::string key : {"a", "b", "c"}) {
+            DedupeRecord row{key, long_field, "v", std::to_string(i), long_field + key, i + 1};
+            if (!write_record_stream(part, row, true)) return 1;
+        }
+    }
+    std::string keys;
+    bool full_ok = true;
+    uint64_t merged_bytes = 0;
+    const auto distinct = merge_sorted_chunks(parts, true, 128, [&](const ChunkRow& row) {
+        keys += row.a;
+        full_ok &= row.b == long_field && row.c == "v" && row.file == "0" && row.line == 1 &&
+                   row.source_line == long_field + std::string(row.a);
+    }, [&](uint64_t bytes) { merged_bytes += bytes; });
+    if (distinct != 3 || keys != "abc" || !full_ok ||
+        merged_bytes != fs::file_size(parts[0]) + fs::file_size(parts[1])) {
+        std::cerr << "cross-buffer merge failed\n";
         return 1;
     }
 
