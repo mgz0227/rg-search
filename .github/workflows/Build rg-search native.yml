@@ -5,6 +5,10 @@ on:
   push:
     tags:
       - 'v*'
+      - 'V*'
+
+env:
+  RGS_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
 
 permissions:
   contents: write
@@ -84,6 +88,10 @@ jobs:
           grep -n 'sync_with_stdio(false)' "$SRC" | head -n 3 || true
           grep -n 'cin.tie' "$SRC" | head -n 3 || true
 
+      - name: Prepare build version
+        run: |
+          python3 -c 'import json, os; print("#define RGS_VERSION", json.dumps(os.environ["RGS_VERSION"], ensure_ascii=False))' > "$RUNNER_TEMP/rgs-version.h"
+
       - name: Build Linux x64 binary
         shell: bash
         run: |
@@ -91,12 +99,15 @@ jobs:
           mkdir -p dist
           SRC_DIR="${{ steps.locate.outputs.src_dir }}"
           g++ -std=c++20 -O3 -DNDEBUG -pthread \
+            -include "$RUNNER_TEMP/rgs-version.h" \
             -finput-charset=UTF-8 -fexec-charset=UTF-8 \
             "$SRC_DIR/src/rgs.cpp" -o dist/rgs-linux-x64
           strip dist/rgs-linux-x64 || true
           chmod +x dist/rgs-linux-x64
+          test "$(./dist/rgs-linux-x64 --version)" = "rgs-native $RGS_VERSION"
           ./dist/rgs-linux-x64 --self-test
           python3 "$SRC_DIR/tests/test_resume.py" ./dist/rgs-linux-x64
+          python3 "$SRC_DIR/tests/test_progress.py" ./dist/rgs-linux-x64
           printf 'q\n' | timeout 10s ./dist/rgs-linux-x64 --menu
           file dist/rgs-linux-x64
 
@@ -106,6 +117,7 @@ jobs:
           set -euo pipefail
           SRC_DIR="${{ steps.locate.outputs.src_dir }}"
           x86_64-w64-mingw32-g++ -std=c++20 -O3 -DNDEBUG \
+            -include "$RUNNER_TEMP/rgs-version.h" \
             -finput-charset=UTF-8 -fexec-charset=UTF-8 \
             -static -static-libgcc -static-libstdc++ \
             "$SRC_DIR/src/rgs.cpp" -o dist/rgs-windows-x64.exe -lws2_32
@@ -156,6 +168,9 @@ jobs:
       - name: Test Windows exe
         shell: pwsh
         run: |
+          if ((.\dist\rgs-windows-x64.exe --version) -cne "rgs-native $env:RGS_VERSION") {
+            throw "Windows binary version does not match the build version."
+          }
           .\dist\rgs-windows-x64.exe --self-test
           "q" | .\dist\rgs-windows-x64.exe --menu
 

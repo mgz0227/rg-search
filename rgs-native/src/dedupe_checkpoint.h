@@ -57,8 +57,24 @@ static uint64_t restore_checkpoint(const fs::path& root, const std::string& snap
     }
     if (fs::exists(inputs)) {
         std::ifstream in(inputs, std::ios::binary);
-        if (!in || std::string(std::istreambuf_iterator<char>(in), {}) != snapshot)
-            throw std::runtime_error("Checkpoint inputs or options have changed: " + inputs.string());
+        if (!in) throw std::runtime_error("Cannot open checkpoint inventory: " + inputs.string());
+        std::string saved(std::istreambuf_iterator<char>(in), {});
+        if (saved != snapshot) {
+            std::istringstream old(std::move(saved)), current(snapshot);
+            std::string old_version, version, old_path, path, old_options, options;
+            if (!std::getline(old, old_version) || !std::getline(current, version) || old_version != version ||
+                !(old >> std::quoted(old_path)) || !(current >> std::quoted(path)))
+                throw std::runtime_error("Invalid checkpoint inventory: " + inputs.string());
+            if (old_path != path)
+                throw std::runtime_error("Checkpoint output path changed.\n原输出: " + old_path +
+                    "\n本次输出: " + path + "\n续跑时请在输出文件一栏填入原输出的完整路径 (-o)。");
+            std::getline(old >> std::ws, old_options);
+            std::getline(current >> std::ws, options);
+            if (old_options != options)
+                throw std::runtime_error("Checkpoint options changed (columns parse format limit threads merge-fan-in memory-bytes)."
+                    "\n原设置: " + old_options + "\n本次设置: " + options);
+            throw std::runtime_error("Checkpoint input files changed (path, size or modification time): " + inputs.string());
+        }
     } else {
         if (!commits.empty()) throw std::runtime_error("Missing checkpoint input inventory");
         publish_metadata(inputs, snapshot);

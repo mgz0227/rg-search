@@ -57,10 +57,14 @@ namespace fs = std::filesystem;
 
 #include "checkpoint_dir.h"
 
-static constexpr const char* APP_VERSION = "5.3.0-native-cpp-external-dedupe";
+#ifndef RGS_VERSION
+#define RGS_VERSION "dev"
+#endif
+static constexpr const char* APP_VERSION = RGS_VERSION;
 
 struct Args {
     bool help = false;
+    bool version = false;
     bool self_test = false;
     bool interactive = false;
     bool gui = false;
@@ -1042,7 +1046,7 @@ private:
         if (!s) return;
         double elapsed = elapsed_seconds();
         s << "{\n"
-          << "  \"version\": \"" << APP_VERSION << "\",\n"
+          << "  \"version\": \"" << json_escape(APP_VERSION) << "\",\n"
           << "  \"generated_at\": \"" << now_iso() << "\",\n"
           << "  \"mode\": \"abc-native\",\n"
           << "  \"output\": \"" << json_escape(args_.output) << "\",\n"
@@ -1266,12 +1270,14 @@ public:
     ~DirectoryDeduper() { if (!args_.resume) cleanup_temp_dir(); }
 
     bool run(Stats& stats, std::string* error_message = nullptr) {
+        bool ok = false;
         try {
-            return run_job(stats, error_message);
+            ok = run_job(stats, error_message);
         } catch (const std::exception& e) {
             if (error_message) *error_message = e.what();
-            return false;
         }
+        progress_.finish();
+        return ok;
     }
 
 private:
@@ -1305,7 +1311,7 @@ private:
             snapshot = input_snapshot(args_, files);
             next_id_ = restore_checkpoint(temp_root_, snapshot, files, cursors, chunks_);
             if (!args_.quiet && next_id_)
-                std::cerr << "Resuming dedupe: sorted chunks=" << chunks_.size() << "\n";
+                progress_.resumed(chunks_.size());
         }
 
         uint64_t scanned = 0, finished_files = 0;
@@ -1691,7 +1697,7 @@ private:
         if (!s) throw std::runtime_error("Cannot open summary: " + args_.summary);
         double elapsed = elapsed_seconds();
         s << "{\n"
-          << "  \"version\": \"" << APP_VERSION << "\",\n"
+          << "  \"version\": \"" << json_escape(APP_VERSION) << "\",\n"
           << "  \"generated_at\": \"" << now_iso() << "\",\n"
           << "  \"mode\": \"abc-directory-dedupe-external-sort\",\n"
           << "  \"output\": \"" << json_escape(args_.output) << "\",\n"
@@ -1744,8 +1750,10 @@ static int run_dedupe_only(Args args) {
         std::cout << "独立去重完成: parsed=" << stats.parsed_triples.load()
                   << " written=" << stats.written.load()
                   << " dup=" << stats.duplicates.load()
-                  << " elapsed=" << std::fixed << std::setprecision(3) << elapsed << "s\n"
-                  << "output=" << output << "\n";
+                  << " elapsed=";
+        if (elapsed >= 60) std::cout << progress_time(static_cast<uint64_t>(elapsed));
+        else std::cout << std::fixed << std::setprecision(3) << elapsed << 's';
+        std::cout << "\noutput=" << output << "\n";
     }
     return 0;
 }
@@ -1766,11 +1774,12 @@ static int run_dedupe_only(Args args) {
 }
 
 static void print_help() {
-    std::cout << R"HELP(rgs-native v5.3.0-external-dedupe
+    std::cout << "rgs-native " << APP_VERSION << R"HELP(
 
 用法 / Usage:
   rgs                 # 先选择 CLI 交互式或浏览器 GUI
   rgs --menu          # 显示启动菜单
+  rgs --version       # 显示构建版本
   rgs --cli           # 直接进入检索交互式
   rgs --dedupe        # 直接进入独立去重交互式
   rgs --gui           # 打开本地浏览器 GUI
@@ -1909,6 +1918,7 @@ static Args parse_args(int argc, char** argv, std::string* err) {
     if (argc <= 1) return args;
     std::string first = argv[1];
     if (first == "--help" || first == "-h" || first == "help") { args.help = true; return args; }
+    if (first == "--version") { args.version = true; return args; }
     if (first == "--self-test") { args.self_test = true; return args; }
     if (first == "--menu" || first == "menu") { return args; }
     if (first == "--cli" || first == "interactive" || first == "cli") { args.interactive = true; return args; }
@@ -2021,7 +2031,7 @@ static int run_interactive_cli() {
     return run_scan(args);
 }
 
-static int run_interactive_dedupe() {
+static int prompt_and_run_dedupe() {
     std::cout << "\n=== rgs-native 独立交互式去重 ===\n" << std::flush;
     std::cout << "说明：该模式不需要关键词，不走检索 CLI，也不走 GUI。\n"
               << "会读取目录下所有匹配文件，分块排序落盘，再外部归并，按 A -> B -> C 去重。\n" << std::flush;
@@ -2078,6 +2088,24 @@ static int run_interactive_dedupe() {
 
     std::cout << "\n开始独立去重...\n" << std::flush;
     return run_dedupe_only(args);
+}
+
+static int run_interactive_dedupe() {
+    int status = 1;
+    try {
+        status = prompt_and_run_dedupe();
+    } catch (const std::exception& e) {
+        std::cerr << "错误 / Error: " << e.what() << '\n';
+    }
+#ifdef _WIN32
+    DWORD mode;
+    if (status != 0 && GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode)) {
+        std::cerr << "按 Enter 键退出。" << std::flush;
+        std::string line;
+        std::getline(std::cin, line);
+    }
+#endif
+    return status;
 }
 
 static std::string url_decode(std::string_view in) {
@@ -2340,7 +2368,7 @@ static int run_gui_server() {
 
 static int run_start_menu() {
     while (true) {
-        std::cout << "\n=== rgs-native v" << APP_VERSION << " ===\n"
+        std::cout << "\n=== rgs-native " << APP_VERSION << " ===\n"
                   << "1) CLI 交互式极速检索\n"
                   << "2) 独立交互式去重\n"
                   << "3) GUI 浏览器界面\n"
@@ -2358,6 +2386,10 @@ static int run_start_menu() {
 }
 
 static int self_test() {
+    if (progress_time(59) != "59s" || progress_time(60) != "1m 00s" || progress_time(4176) != "69m 36s") {
+        std::cerr << "progress time formatting failed\n";
+        return 1;
+    }
     if (normalize_field_for_output("  part  A ") != "part  A" ||
         normalize_field_for_output("\xEF\xBB\xBF\tpart\r\nA\xE2\x80\x8B") != "part A") {
         std::cerr << "field normalization failed\n";
@@ -2557,6 +2589,7 @@ int main(int argc, char** argv) {
     Args args = parse_args(argc, argv, &err);
     if (!err.empty()) { std::cerr << err << "\n"; return 2; }
     if (args.help) { print_help(); return 0; }
+    if (args.version) { std::cout << "rgs-native " << APP_VERSION << '\n'; return 0; }
     if (args.self_test) return self_test();
     if (args.interactive) return run_interactive_cli();
     if (args.dedupe_interactive) return run_interactive_dedupe();

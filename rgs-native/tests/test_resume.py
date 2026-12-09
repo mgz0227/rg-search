@@ -31,7 +31,7 @@ def exercise_resume(binary, root):
     output = root / "out.csv"
     checkpoint = root / "out.csv.rgs-resume"
     summary = root / "summary.json"
-    cmd = [binary, "dedupe", "--resume", "-p", data, "-o", output, "--summary", summary,
+    cmd = [binary, "dedupe", "--resume", "-p", data, "-o", output.name, "--summary", summary, "--temp-dir", root,
            "--threads", "2", "--memory", "16M", "--merge-fan-in", "2",
            "--parse", "simple", "--columns", "full", "--format", "csv"]
 
@@ -39,7 +39,7 @@ def exercise_resume(binary, root):
     output.mkdir()
     sentinel = output / "keep"
     sentinel.touch()
-    with subprocess.Popen(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL) as proc:
+    with subprocess.Popen(cmd, cwd=root, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL) as proc:
         try:
             deadline = time.monotonic() + 60
             while not all((checkpoint / name).is_file() for name in ("commit_0", "commit_1")):
@@ -52,10 +52,14 @@ def exercise_resume(binary, root):
             proc.kill()
             proc.wait()
 
-    def run(success, message=b""):
-        result = subprocess.run(cmd, capture_output=True, timeout=120)
+    def run(success, message=b"", cwd=root, options=None):
+        argv = cmd.copy()
+        for option, value in (options or {}).items():
+            argv[argv.index(option) + 1] = value
+        result = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=120)
         assert (result.returncode == 0) == success, result.stderr
         assert message in result.stderr.lower(), result.stderr
+        return result.stderr
 
     run(False, b"resuming")
     assert sentinel.is_file()
@@ -63,9 +67,21 @@ def exercise_resume(binary, root):
     output.rmdir()
     output.write_bytes(b"previous output")
 
+    other = root / "other"
+    other.mkdir()
+    message = run(False, b"checkpoint output path changed", cwd=other)
+    for path in (output, other / output.name):
+        assert path.as_posix().lower().encode() in message.replace(b"\\", b"/").lower(), message
+    assert not (other / output.name).exists()
+    assert output.read_bytes() == b"previous output"
+
+    message = run(False, b"checkpoint options changed", options={"--threads": "1"})
+    assert b"full simple csv 0 2 2 " in message and b"full simple csv 0 1 2 " in message
+    assert output.read_bytes() == b"previous output"
+
     added = data / "added.txt"
     added.touch()
-    run(False, b"changed")
+    run(False, b"checkpoint input files changed")
     assert output.read_bytes() == b"previous output"
     added.unlink()
 
@@ -79,7 +95,7 @@ def exercise_resume(binary, root):
     with chunk.open("r+b") as f:
         f.write(length)
 
-    run(True, b"resuming")
+    run(True, b"resuming", cwd=other, options={"-o": output})
     assert not checkpoint.exists()
     with output.open(encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))

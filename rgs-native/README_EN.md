@@ -42,6 +42,8 @@ The `A` field may be a URL. The parser understands `https://` and common URL por
 
 ## Build
 
+Run `rgs --version` to see the build version. Release builds use the Git tag (for example, `v5.6.0`). Direct source builds default to `dev`.
+
 ### Linux / macOS
 
 ```bash
@@ -278,7 +280,9 @@ Summary output is off by default to reduce extra I/O. Enable it with:
 
 The `dedupe` command parses matching files into A/B/C records, sorts them in chunks on disk, then merges the chunks in A, B, C order. It emits one record per distinct triple. The `--memory` option sets the target sort buffer size and defaults to `512M`. All workers share this budget. The scanner and merge readers use bounded sequential buffers. Very long individual lines, the current record from each merge input, and output buffers require additional memory.
 
-Progress goes to stderr every five seconds and at phase changes. The scanner reports bytes, files, chunks, and the number of workers sorting or spilling. Intermediate merges report each group separately. Final output reports the percentage of serialized chunk input consumed, rows and bytes produced, average write speed, and estimated time remaining. Use `--quiet` to suppress progress.
+Terminal progress updates in place on one line every five seconds and at phase changes. Narrow windows show fewer fields. Redirecting stderr preserves a line per update. Use `--quiet` to suppress progress. Elapsed time and ETA use minutes and seconds from one minute onward, such as `1m 00s`.
+
+The scanner reports input bytes and chunk status. Intermediate merges report each group separately. During final output, the read percentage uses the total serialized chunk bytes. Rows and bytes written measure the generated output. Each chunk record stores an eight-byte length for each of A, B and C, so the chunks can be larger than the original text.
 
 Choose option `2` in the menu or run `./rgs dedupe` for the interactive wizard, which enables checkpoints by default. In scripts, pass `--resume` on the first run.
 
@@ -287,6 +291,8 @@ Choose option `2` in the menu or run `./rgs dedupe` for the interactive wizard, 
 ```
 
 After an interruption, run the same command from the same working directory. The job reuses committed scan chunks and completed intermediate merge groups. If interrupted during final output, it restarts the final merge from the saved chunks. Keep the input file list, contents, modification times, and command options unchanged between runs.
+
+Starting in a different directory changes where relative output paths resolve. Enter the saved absolute output path in the wizard or pass it with `-o`. Keep the input paths and `--temp-dir` pointing to their original locations.
 
 Checkpoints live beside the output file, in `deduped.txt.rgs-resume/` for this example. To use a different disk, specify the same `--temp-dir DIR` on both runs. This places the checkpoint in `DIR/deduped.txt.rgs-resume/`. The job removes its chunks and checkpoint files after success.
 
