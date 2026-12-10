@@ -13,8 +13,8 @@ class DedupeProgress {
 public:
     void start(const Args& args) {
         quiet_ = args.quiet;
-        const auto dir = dedupe_log_dir();
         std::error_code ec;
+        const auto dir = executable_directory(ec);
         if (!dir.empty()) {
             auto stamp = now_iso();
             std::replace(stamp.begin(), stamp.end(), ':', '-');
@@ -22,8 +22,8 @@ public:
             const auto path = dir / ("dedupe-" + stamp + "-" + std::to_string(current_process_id_number()) +
                                      "-" + std::to_string(tick) + ".log");
             log_path_ = path_utf8(path);
-            fs::create_directories(dir, ec);
-            if (!ec) log_.open(path, std::ios::binary | std::ios::app);
+            log_.open(path, std::ios::binary | std::ios::app);
+            if (!log_) ec.assign(errno, std::generic_category());
         }
         if (log_.is_open()) {
             std::string output = diagnostic_utf8(args.output);
@@ -38,7 +38,8 @@ public:
                       " resume=" + (args.resume ? "yes" : "no"));
             if (!quiet_) std::cerr << "去重日志: " << log_path_ << '\n';
         } else {
-            std::cerr << "警告: 无法创建去重日志 " << log_path_ << (ec ? " " + ec.message() : "") << '\n';
+            std::cerr << "警告: 无法在程序目录创建去重日志 " << log_path_
+                      << (ec ? " " + diagnostic_utf8(ec.message()) : "") << '\n';
             if (quiet_) return;
         }
         worker_ = std::jthread([this](std::stop_token stop) {

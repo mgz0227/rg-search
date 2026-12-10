@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,9 @@ import time
 def exercise_resume(binary, root):
     data = root / "data"
     data.mkdir()
+    app = data / "program"
+    app.mkdir()
+    binary = Path(shutil.copy2(binary, app))
     expected = {}
     blocks, repeats = 32, 8000
     for name, suffix in (("a", ".txt"), ("z", ".log")):
@@ -30,20 +34,29 @@ def exercise_resume(binary, root):
             f.write(source.encode())  # Last line has no newline.
             expected[key] = (path.as_posix(), 2 + blocks * repeats, source)
 
+    notes = app / "dedupe-notes.log"
+    notes.write_bytes(b"notes:station:ok\n")
+    expected["notes", "station", "ok"] = (notes.as_posix(), 1, "notes:station:ok")
+    archive = data / "archived"
+    archive.mkdir()
+    old_log = archive / "dedupe-2026-01-01T12-34-56-41-12345.log"
+    old_log.write_text("2026-01-01T12:34:56 START 开始 pid=41 output=/tmp/out.txt resume=yes\n"
+                       "tool:must:skip\n", encoding="utf-8")
+    ordinary = archive / "dedupe-2026-01-01T12-34-56-42-12346.log"
+    ordinary.write_bytes(b"ordinary:must:stay\n")
+    expected["ordinary", "must", "stay"] = (ordinary.as_posix(), 1, "ordinary:must:stay")
     output = root / "out.csv"
     checkpoint = root / "out.csv.rgs-resume"
     summary = root / "summary.json"
     cmd = [binary, "dedupe", "--resume", "-p", data, "-o", output.name, "--summary", summary, "--temp-dir", root,
            "--threads", "2", "--memory", "16M", "--merge-fan-in", "2",
-           "--parse", "simple", "--columns", "full", "--format", "csv"]
-    # Scanning this directory must exclude the run's own log and logs from earlier runs.
-    state = data / "state"
+           "--parse", "simple", "--columns", "full", "--format", "csv", "--exclude", binary.as_posix()]
+    state = root / "state"
     env = dict(os.environ, LOCALAPPDATA=str(state), XDG_STATE_HOME=str(state))
-    log_dir = state / "rgs-native" / "logs"
     logs = {}
 
     def new_log():
-        added = set(log_dir.glob("*.log")) - logs.keys()
+        added = set(app.glob("*.log")) - {notes} - logs.keys()
         assert len(added) == 1, added
         path = added.pop()
         logs[path] = raw = path.read_bytes()
@@ -138,9 +151,9 @@ def exercise_resume(binary, root):
     for r in rows:
         assert (r["file"], int(r["line"]), r["source_line"]) == expected[r["A"], r["B"], r["C"]]
     stats = json.loads(summary.read_bytes())
-    parsed = 2 * (blocks * repeats + 1)
+    parsed = 2 * (blocks * repeats + 1) + 2
     assert stats["lines_read"] == parsed + 2
-    assert stats["files_scanned"] == 2
+    assert stats["files_scanned"] == 4
     assert stats["parsed_triples_before_dedupe"] == parsed
     assert stats["written_results"] == len(expected)
     assert stats["duplicates_removed"] == parsed - len(expected)

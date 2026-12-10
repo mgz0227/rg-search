@@ -43,6 +43,9 @@
 #include <windows.h>
 #pragma comment(lib, "ws2_32.lib")
 #else
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -480,24 +483,49 @@ static std::string exception_text(const std::exception& error) {
     return diagnostic_utf8(error.what());
 }
 
-static fs::path dedupe_log_dir() {
+static fs::path executable_directory(std::error_code& ec) {
 #ifdef _WIN32
-    if (const auto* base = _wgetenv(L"LOCALAPPDATA"); base && *base)
-        return fs::path(base) / "rgs-native" / "logs";
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (!length) {
+            ec.assign(GetLastError(), std::system_category());
+            return {};
+        }
+        if (length < path.size()) {
+            path.resize(length);
+            return fs::path(path).parent_path();
+        }
+        path.resize(path.size() * 2);
+    }
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> path(size);
+    if (!size || _NSGetExecutablePath(path.data(), &size) != 0) {
+        ec = std::make_error_code(std::errc::filename_too_long);
+        return {};
+    }
+    return fs::canonical(path.data(), ec).parent_path();
 #else
-    if (const auto* base = std::getenv("XDG_STATE_HOME"); base && fs::path(base).is_absolute())
-        return fs::path(base) / "rgs-native" / "logs";
-    if (const auto* home = std::getenv("HOME"); home && *home)
-        return fs::path(home) / ".local" / "state" / "rgs-native" / "logs";
+    return fs::read_symlink("/proc/self/exe", ec).parent_path();
 #endif
-    return {};
 }
 
 static bool is_dedupe_log(const fs::path& p) {
-    if (p.extension() != ".log" || !p.filename().generic_string().starts_with("dedupe-")) return false;
-    static const auto dir = dedupe_log_dir();
-    std::error_code ec;
-    return !dir.empty() && fs::equivalent(p.has_parent_path() ? p.parent_path() : fs::path("."), dir, ec);
+    if (p.extension() != ".log") return false;
+    const auto name = path_utf8(p.filename());
+    if (!name.starts_with("dedupe-")) return false;
+    static const std::regex generated(R"(dedupe-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d+--?\d+\.log)");
+    if (!std::regex_match(name, generated)) return false;
+
+    // Match a run log even after it has been moved. A similarly named data file is still input.
+    constexpr std::string_view marker = " START 开始 pid=";
+    std::array<char, 19 + marker.size()> prefix{};
+    std::ifstream input(p, std::ios::binary);
+    if (!input.read(prefix.data(), prefix.size()))
+        return input.eof() && input.gcount() == 0; // A concurrent run may still be writing START.
+    return std::string_view(prefix.data() + 19, marker.size()) == marker;
 }
 
 static bool looks_like_output_temp_file(const fs::path& candidate, const fs::path& output) {

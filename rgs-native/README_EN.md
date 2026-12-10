@@ -42,7 +42,7 @@ The `A` field may be a URL. The parser understands `https://` and common URL por
 
 ## Build
 
-Run `rgs --version` to see the build version. Release builds use the Git tag (for example, `v5.7.0`). Direct source builds default to `dev`.
+Run `rgs --version` to see the build version. Release builds use the Git tag (for example, `v5.7.1`). Direct source builds default to `dev`.
 
 ### Linux / macOS
 
@@ -284,7 +284,7 @@ Terminal progress updates in place on one line every five seconds and at phase c
 
 The scanner reports input bytes and chunk status. Intermediate merges report each group separately. During final output, the read percentage uses the total serialized chunk bytes. Rows and bytes written measure the generated output. Each chunk record stores an eight-byte length for each of A, B and C, so the chunks can be larger than the original text.
 
-Each standalone run writes its own UTF-8 log, including in quiet mode. Open `%LOCALAPPDATA%\rgs-native\logs` on Windows or `~/.local/state/rgs-native/logs/` on Linux (`XDG_STATE_HOME` is supported). Sort by modification time to find the latest run. The program displays the log path at startup. Each log records the PID, output path, phase changes and progress at one-minute intervals.
+Each standalone run writes a UTF-8 `dedupe-*.log` file beside the executable, including in quiet mode and when launched from another working directory. Sort by modification time to find the latest run. The program displays the full log path at startup unless quiet mode is enabled. Each log records the PID, output path, phase changes and progress at one-minute intervals. If the executable directory is read-only, the program warns and continues deduplicating.
 
 `PUBLISHED` confirms that the result file was committed. `COMPLETED` confirms success and includes the written and duplicate counts. `FAILED` records the phase, error, and whether the result was committed. If the process exits without either final status, check the last progress entry. A log write error produces a warning.
 
