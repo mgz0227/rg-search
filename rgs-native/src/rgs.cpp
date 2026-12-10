@@ -442,6 +442,64 @@ static bool is_checkpoint_dir(const fs::path& p) {
     return fs::exists(p / ".rgs-owner", ec) || fs::exists(p / ".rgs-owner-keep", ec);
 }
 
+static std::string path_utf8(const fs::path& path) {
+    const auto text = path.u8string();
+    return {text.begin(), text.end()};
+}
+
+// Windows can embed a system-code-page message between UTF-8 text and file paths.
+static std::string diagnostic_utf8(std::string text) {
+#ifdef _WIN32
+    if (!text.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(), -1, nullptr, 0)) {
+        const int size = MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, nullptr, 0);
+        std::wstring wide(size, L'\0');
+        if (size && MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, wide.data(), size)) {
+            wide.pop_back();
+            return path_utf8(fs::path(wide));
+        }
+    }
+#endif
+    return text;
+}
+
+static std::string exception_text(const std::exception& error) {
+#ifdef _WIN32
+    if (auto file = dynamic_cast<const fs::filesystem_error*>(&error)) {
+        std::string message = file->what();
+        const auto reason = file->code().message();
+        const auto at = message.find(reason);
+        if (!reason.empty() && at != std::string::npos) {
+            message.resize(at);
+            message += diagnostic_utf8(reason);
+            if (!file->path1().empty()) message += " [" + path_utf8(file->path1()) + "]";
+            if (!file->path2().empty()) message += " [" + path_utf8(file->path2()) + "]";
+            return message;
+        }
+    }
+#endif
+    return diagnostic_utf8(error.what());
+}
+
+static fs::path dedupe_log_dir() {
+#ifdef _WIN32
+    if (const auto* base = _wgetenv(L"LOCALAPPDATA"); base && *base)
+        return fs::path(base) / "rgs-native" / "logs";
+#else
+    if (const auto* base = std::getenv("XDG_STATE_HOME"); base && fs::path(base).is_absolute())
+        return fs::path(base) / "rgs-native" / "logs";
+    if (const auto* home = std::getenv("HOME"); home && *home)
+        return fs::path(home) / ".local" / "state" / "rgs-native" / "logs";
+#endif
+    return {};
+}
+
+static bool is_dedupe_log(const fs::path& p) {
+    if (p.extension() != ".log" || !p.filename().generic_string().starts_with("dedupe-")) return false;
+    static const auto dir = dedupe_log_dir();
+    std::error_code ec;
+    return !dir.empty() && fs::equivalent(p.has_parent_path() ? p.parent_path() : fs::path("."), dir, ec);
+}
+
 static bool looks_like_output_temp_file(const fs::path& candidate, const fs::path& output) {
     std::string cname = candidate.filename().generic_string();
     std::string oname = output.filename().generic_string();
@@ -720,7 +778,7 @@ public:
         try {
             replace_file(tmp_path_, final_path_);
         } catch (const std::exception& e) {
-            if (error_message) *error_message = e.what();
+            if (error_message) *error_message = exception_text(e);
             return false;
         }
         committed_ = true;
@@ -946,6 +1004,7 @@ private:
     }
 
     void add_file(const fs::path& p, std::vector<fs::path>& files, Stats& stats) {
+        if (is_dedupe_log(p)) return;
         stats.files_seen.fetch_add(1, std::memory_order_relaxed);
 
         // Never scan the output file, summary file, or stale temporary outputs.
@@ -1271,12 +1330,15 @@ public:
 
     bool run(Stats& stats, std::string* error_message = nullptr) {
         bool ok = false;
+        std::string local_error;
+        if (!error_message) error_message = &local_error;
         try {
             ok = run_job(stats, error_message);
         } catch (const std::exception& e) {
-            if (error_message) *error_message = e.what();
+            *error_message = exception_text(e);
         }
-        progress_.finish();
+        if (!ok) *error_message = diagnostic_utf8(*error_message);
+        progress_.finish(ok, *error_message, stats, elapsed_seconds());
         return ok;
     }
 
@@ -1284,10 +1346,11 @@ private:
     bool run_job(Stats& stats, std::string* error_message) {
         start_ = std::chrono::steady_clock::now();
         if (args_.threads == 0) args_.threads = 1;
-        if (!args_.quiet) progress_.start();
-        progress_.phase("枚举输入文件");
+        progress_.start(args_);
+        progress_.phase("准备任务");
         if (!validate(error_message) || !prepare_temp_dir(error_message)) return false;
 
+        progress_.phase("枚举输入文件");
         auto files = collect_files(stats);
         if (files.empty()) throw std::runtime_error("No input files matched the filters.");
         const size_t lanes = std::min<size_t>(args_.threads, files.size());
@@ -1295,12 +1358,10 @@ private:
         const size_t active = std::min(lanes, std::max<size_t>(1, args_.dedupe_chunk_bytes / (8ULL << 20)));
         const size_t cap = args_.dedupe_chunk_bytes / active;
         uint64_t input_bytes = 0;
-        if (!args_.quiet) {
-            for (const auto& p : files) {
-                std::error_code ec;
-                auto bytes = fs::file_size(p, ec);
-                if (!ec) input_bytes += bytes;
-            }
+        for (const auto& p : files) {
+            std::error_code ec;
+            auto bytes = fs::file_size(p, ec);
+            if (!ec) input_bytes += bytes;
         }
         std::vector<ScanCursor> cursors(lanes);
         for (size_t i = 0; i < lanes; ++i) cursors[i].file = i;
@@ -1310,7 +1371,7 @@ private:
             std::sort(files.begin(), files.end());
             snapshot = input_snapshot(args_, files);
             next_id_ = restore_checkpoint(temp_root_, snapshot, files, cursors, chunks_);
-            if (!args_.quiet && next_id_)
+            if (next_id_)
                 progress_.resumed(chunks_.size());
         }
 
@@ -1342,7 +1403,7 @@ private:
                         if (advanced && !fatal_.load()) flush_chunk(lane, cursor, rows, heap_bytes);
                     }
                 } catch (const std::exception& e) {
-                    set_fatal(e.what(), error_message);
+                    set_fatal(exception_text(e), error_message);
                 }
             });
         }
@@ -1367,6 +1428,7 @@ private:
             final_bytes += chunk.bytes;
             depth = std::max(depth, chunk.depth);
         }
+        progress_.phase("打开输出文件");
         Writer writer(args_);
         const auto output_parent = fs::absolute(fs::path(args_.output)).parent_path();
         const bool local_checkpoint = args_.resume && same_path_key(fs::absolute(temp_root_).parent_path(), output_parent);
@@ -1391,8 +1453,10 @@ private:
         if (args_.resume && snapshot != input_snapshot(args_, files))
             throw std::runtime_error("Input files changed during dedupe; output was not published.");
         if (!writer.close_and_commit(error_message)) return false;
+        progress_.published();
         stats.written = written;
         stats.duplicates = stats.parsed_triples.load() - unique;
+        if (!args_.no_summary && !args_.summary.empty()) progress_.phase("写入摘要");
         write_summary(stats, files.size(), unique, final_chunks.size(), depth);
         if (args_.resume) {
             progress_.phase("清理断点");
@@ -1426,6 +1490,14 @@ private:
         if (args_.merge_fan_in < 2) args_.merge_fan_in = 2;
         if (args_.merge_fan_in > 1024) args_.merge_fan_in = 1024;
         if (args_.dedupe_chunk_bytes < 16ULL * 1024ULL * 1024ULL) args_.dedupe_chunk_bytes = 16ULL * 1024ULL * 1024ULL;
+        if (args_.dedupe_interactive) {
+            fs::path output(args_.output);
+            const auto parent = output.parent_path();
+            std::error_code ec;
+            if (!parent.empty()) fs::create_directories(parent, ec);
+            if (ec) throw std::runtime_error("无法创建输出目录: " + path_utf8(parent) + " (" + std::to_string(ec.value()) + ")");
+            if (fs::is_directory(output)) throw std::runtime_error("输出文件路径已被目录占用: " + path_utf8(output));
+        }
         return true;
     }
 
@@ -1455,7 +1527,7 @@ private:
         std::error_code ec;
         fs::create_directories(temp_root_, ec);
         if (ec) {
-            if (error_message) *error_message = "Cannot create temp directory: " + temp_root_.generic_string() + ": " + ec.message();
+            if (error_message) *error_message = "Cannot create temp directory: " + path_utf8(temp_root_) + ": " + diagnostic_utf8(ec.message());
             return false;
         }
         return true;
@@ -1495,6 +1567,7 @@ private:
     }
 
     void add_file(const fs::path& p, std::vector<fs::path>& files, Stats& stats) {
+        if (is_dedupe_log(p)) return;
         stats.files_seen.fetch_add(1, std::memory_order_relaxed);
 
         fs::path output_path(args_.output);
@@ -1693,14 +1766,14 @@ private:
 
     void write_summary(const Stats& stats, size_t file_count, uint64_t unique_total, size_t final_chunks, size_t merge_passes) {
         if (args_.no_summary || args_.summary.empty()) return;
-        std::ofstream s(args_.summary, std::ios::binary | std::ios::trunc);
+        std::ofstream s(fs::path(args_.summary), std::ios::binary | std::ios::trunc);
         if (!s) throw std::runtime_error("Cannot open summary: " + args_.summary);
         double elapsed = elapsed_seconds();
         s << "{\n"
           << "  \"version\": \"" << json_escape(APP_VERSION) << "\",\n"
           << "  \"generated_at\": \"" << now_iso() << "\",\n"
           << "  \"mode\": \"abc-directory-dedupe-external-sort\",\n"
-          << "  \"output\": \"" << json_escape(args_.output) << "\",\n"
+          << "  \"output\": \"" << json_escape(path_utf8(args_.output)) << "\",\n"
           << "  \"format\": \"" << args_.format << "\",\n"
           << "  \"parse_mode\": \"" << args_.parse_mode << "\",\n"
           << "  \"threads\": " << args_.threads << ",\n"
@@ -1753,7 +1826,7 @@ static int run_dedupe_only(Args args) {
                   << " elapsed=";
         if (elapsed >= 60) std::cout << progress_time(static_cast<uint64_t>(elapsed));
         else std::cout << std::fixed << std::setprecision(3) << elapsed << 's';
-        std::cout << "\noutput=" << output << "\n";
+        std::cout << "\noutput=" << path_utf8(output) << "\n";
     }
     return 0;
 }
@@ -2031,6 +2104,22 @@ static int run_interactive_cli() {
     return run_scan(args);
 }
 
+static std::string wizard_path(std::string_view text) {
+    if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+        text.remove_prefix(1);
+        text.remove_suffix(1);
+    }
+#ifdef _WIN32
+    // The console uses UTF-8. Args carries the narrow encoding expected by this STL's filesystem.
+    fs::path path(std::u8string(text.begin(), text.end()));
+    const auto native = path.string();
+    if (fs::path(native) != path) throw std::runtime_error("当前 Windows 代码页不能完整表示此路径。");
+    return native;
+#else
+    return std::string(text);
+#endif
+}
+
 static int prompt_and_run_dedupe() {
     std::cout << "\n=== rgs-native 独立交互式去重 ===\n" << std::flush;
     std::cout << "说明：该模式不需要关键词，不走检索 CLI，也不走 GUI。\n"
@@ -2038,6 +2127,7 @@ static int prompt_and_run_dedupe() {
 
     Args args;
     args.dedupe_only = true;
+    args.dedupe_interactive = true;
     args.scan = false;
     args.keywords.clear();
     args.keyword_files.clear();
@@ -2049,9 +2139,20 @@ static int prompt_and_run_dedupe() {
 
     std::string path_line = prompt_line("去重路径，多个文件或目录用 ; 分隔");
     args.paths = split_list(path_line, ';');
+    for (auto& path : args.paths) path = wizard_path(path);
 
-    args.output = prompt_line("输出文件", args.output);
+    auto destination = wizard_path(prompt_line("输出文件或目录（可输入或拖入已有目录，新目录末尾加 /，自定义文件名可填完整路径）", args.output));
     args.format = lower_ascii(prompt_line("输出格式 csv/txt/jsonl", args.format));
+    fs::path output(destination.empty() ? args.output : destination);
+    std::error_code ec;
+    if (!output.has_filename() || fs::is_directory(output, ec)) {
+        fs::path filename(args.output);
+        if (args.format == "csv" || args.format == "jsonl") filename.replace_extension(args.format);
+        output /= filename;
+    }
+    args.output = output.string();
+    const auto absolute = fs::absolute(output, ec);
+    std::cout << "输出文件: " << path_utf8(ec ? output : absolute.lexically_normal()) << '\n';
     args.columns = lower_ascii(prompt_line("输出列 abc/full，abc 最快", args.columns));
     args.parse_mode = lower_ascii(prompt_line("解析模式 urlpath/url/simple", args.parse_mode));
 
@@ -2068,7 +2169,7 @@ static int prompt_and_run_dedupe() {
     if (!memory_cap.empty()) args.dedupe_chunk_bytes = parse_memory_size_or_mb(memory_cap);
 
     args.resume = prompt_bool("保存去重断点，中断后使用相同设置继续", true);
-    args.temp_dir = prompt_line("临时目录，空=输出目录或系统临时目录", "");
+    args.temp_dir = wizard_path(prompt_line("临时目录，空=输出目录或系统临时目录", ""));
 
     std::string fanin = prompt_line("每轮最多合并 chunk 数 merge-fan-in", "256");
     try { args.merge_fan_in = static_cast<size_t>(std::stoull(fanin)); } catch (...) { args.merge_fan_in = 256; }
@@ -2081,7 +2182,7 @@ static int prompt_and_run_dedupe() {
 
     if (prompt_bool("是否写 summary JSON", false)) {
         args.no_summary = false;
-        args.summary = prompt_line("summary 输出文件", args.output + ".summary.json");
+        args.summary = wizard_path(prompt_line("summary 输出文件", path_utf8(output) + ".summary.json"));
     }
 
     args.quiet = prompt_bool("是否静默输出", false);

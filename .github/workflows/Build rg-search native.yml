@@ -108,6 +108,7 @@ jobs:
           ./dist/rgs-linux-x64 --self-test
           python3 "$SRC_DIR/tests/test_resume.py" ./dist/rgs-linux-x64
           python3 "$SRC_DIR/tests/test_progress.py" ./dist/rgs-linux-x64
+          python3 "$SRC_DIR/tests/test_output_directory.py" ./dist/rgs-linux-x64
           printf 'q\n' | timeout 10s ./dist/rgs-linux-x64 --menu
           file dist/rgs-linux-x64
 

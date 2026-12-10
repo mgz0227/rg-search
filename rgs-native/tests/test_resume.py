@@ -2,7 +2,9 @@
 
 import csv
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,8 +16,8 @@ def exercise_resume(binary, root):
     data.mkdir()
     expected = {}
     blocks, repeats = 32, 8000
-    for name in ("a", "z"):
-        path = data / (name + ".txt")
+    for name, suffix in (("a", ".txt"), ("z", ".log")):
+        path = data / (name + suffix)
         with path.open("wb") as f:
             f.write(b"malformed\r\n")
             for i in range(blocks):
@@ -34,12 +36,32 @@ def exercise_resume(binary, root):
     cmd = [binary, "dedupe", "--resume", "-p", data, "-o", output.name, "--summary", summary, "--temp-dir", root,
            "--threads", "2", "--memory", "16M", "--merge-fan-in", "2",
            "--parse", "simple", "--columns", "full", "--format", "csv"]
+    # Scanning this directory must exclude the run's own log and logs from earlier runs.
+    state = data / "state"
+    env = dict(os.environ, LOCALAPPDATA=str(state), XDG_STATE_HOME=str(state))
+    log_dir = state / "rgs-native" / "logs"
+    logs = {}
+
+    def new_log():
+        added = set(log_dir.glob("*.log")) - logs.keys()
+        assert len(added) == 1, added
+        path = added.pop()
+        logs[path] = raw = path.read_bytes()
+        text = raw.decode("utf-8")
+        assert "zone-00" not in text and "tail:a:last" not in text, path
+        events = {}
+        for line in text.splitlines():
+            match = re.match(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)? (\w+)\b", line)
+            assert match, line
+            events[match[1]] = line
+        assert "START" in events, text
+        return events
 
     # An existing directory forces final publication to fail on POSIX and Windows.
     output.mkdir()
     sentinel = output / "keep"
     sentinel.touch()
-    with subprocess.Popen(cmd, cwd=root, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL) as proc:
+    with subprocess.Popen(cmd, cwd=root, env=env, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL) as proc:
         try:
             deadline = time.monotonic() + 60
             while not all((checkpoint / name).is_file() for name in ("commit_0", "commit_1")):
@@ -51,14 +73,27 @@ def exercise_resume(binary, root):
         finally:
             proc.kill()
             proc.wait()
+    interrupted = new_log()
+    assert str(proc.pid) in interrupted["START"]
+    assert output.as_posix().lower() in interrupted["START"].replace("\\", "/").lower()
+    assert "PROGRESS" in interrupted
+    assert not {"PUBLISHED", "COMPLETED", "FAILED"}.intersection(interrupted)
 
-    def run(success, message=b"", cwd=root, options=None):
+    def run(success, message=b"", cwd=root, options=None, published=False):
         argv = cmd.copy()
         for option, value in (options or {}).items():
             argv[argv.index(option) + 1] = value
-        result = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=120)
+        result = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, timeout=120)
         assert (result.returncode == 0) == success, result.stderr
         assert message in result.stderr.lower(), result.stderr
+        events = new_log()
+        assert ("PUBLISHED" in events) == (success or published), events
+        assert ("COMPLETED" in events) == success and ("FAILED" in events) != success, events
+        if success:
+            assert f"written={len(expected)}" in events["COMPLETED"], events
+        else:
+            error = result.stderr.decode("utf-8").partition("错误 / Error: ")[2].splitlines()[0]
+            assert error and error in events["FAILED"], events
         return result.stderr
 
     run(False, b"resuming")
@@ -109,6 +144,17 @@ def exercise_resume(binary, root):
     assert stats["parsed_triples_before_dedupe"] == parsed
     assert stats["written_results"] == len(expected)
     assert stats["duplicates_removed"] == parsed - len(expected)
+
+    # A summary error occurs after the result is committed. Quiet mode still records both events.
+    summary_dir = root / "summary-dir"
+    summary_dir.mkdir()
+    committed = output.read_bytes()
+    output.write_bytes(b"previous output")
+    cmd.append("--quiet")
+    message = run(False, b"summary", options={"--summary": summary_dir}, published=True)
+    assert "[去重]".encode() not in message
+    assert output.read_bytes() == committed
+    assert all(path.read_bytes() == raw for path, raw in logs.items())
 
 
 if __name__ == "__main__":

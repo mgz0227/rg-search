@@ -36,6 +36,8 @@ def exercise_progress(binary, root):
     code, output = in_terminal(cmd, columns)
     assert code == 0, output
     status, summary, _ = output.partition("独立去重完成")
+    log_path, _, status = status.partition("\n")
+    assert log_path.startswith("去重日志: ") and Path(log_path.removeprefix("去重日志: ")).is_file(), output
     assert summary and status.endswith("\n") and status.count("\n") == 1, output
     assert status.count("\r") >= 2 and "扫描" in status and "最终回写" in status, output
     for frame in status.rstrip("\n").split("\r"):
@@ -59,5 +61,6 @@ def exercise_progress(binary, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
+        os.environ["XDG_STATE_HOME"] = temp
         exercise_progress(Path(sys.argv[1]).resolve(), Path(temp))
     print("progress test ok")

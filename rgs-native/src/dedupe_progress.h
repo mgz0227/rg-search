@@ -11,12 +11,42 @@ static std::string progress_time(uint64_t seconds) {
 // Phase changes and timed reports share a mutex. Workers update byte counters in batches.
 class DedupeProgress {
 public:
-    void start() {
+    void start(const Args& args) {
+        quiet_ = args.quiet;
+        const auto dir = dedupe_log_dir();
+        std::error_code ec;
+        if (!dir.empty()) {
+            auto stamp = now_iso();
+            std::replace(stamp.begin(), stamp.end(), ':', '-');
+            const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+            const auto path = dir / ("dedupe-" + stamp + "-" + std::to_string(current_process_id_number()) +
+                                     "-" + std::to_string(tick) + ".log");
+            log_path_ = path_utf8(path);
+            fs::create_directories(dir, ec);
+            if (!ec) log_.open(path, std::ios::binary | std::ios::app);
+        }
+        if (log_.is_open()) {
+            std::string output = diagnostic_utf8(args.output);
+            try {
+                const auto path = fs::absolute(args.output, ec);
+                if (!ec) output = path_utf8(path);
+            } catch (const fs::filesystem_error&) {
+                // Log the original argument if the platform cannot represent it as a path.
+            }
+            log_event("START", "开始 pid=" + std::to_string(current_process_id_number()) +
+                      " output=" + output +
+                      " resume=" + (args.resume ? "yes" : "no"));
+            if (!quiet_) std::cerr << "去重日志: " << log_path_ << '\n';
+        } else {
+            std::cerr << "警告: 无法创建去重日志 " << log_path_ << (ec ? " " + ec.message() : "") << '\n';
+            if (quiet_) return;
+        }
         worker_ = std::jthread([this](std::stop_token stop) {
             std::unique_lock lock(mutex_);
             while (!stop.stop_requested()) {
                 wake_.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
-                if (!stop.stop_requested() && !phase_.empty()) print();
+                if (!stop.stop_requested() && !phase_.empty())
+                    print(std::chrono::steady_clock::now() - last_log_ >= std::chrono::minutes(1));
             }
         });
     }
@@ -24,30 +54,65 @@ public:
     void phase(std::string name, uint64_t total = 0, uint64_t already_done = 0) {
         if (!worker_.joinable()) return;
         std::lock_guard lock(mutex_);
-        if (!phase_.empty() && !live_) print();
+        if (!phase_.empty()) print(true, !live_);
         phase_ = std::move(name);
         total_ = total;
         initial_ = done = already_done;
         started_ = std::chrono::steady_clock::now();
-        print();
+        print(true);
     }
 
     void resumed(size_t count) {
         std::lock_guard lock(mutex_);
+        log_event("RESUMED", "恢复断点 chunks=" + std::to_string(count));
+        if (quiet_) return;
         end_line();
         std::cerr << "Resuming dedupe: sorted chunks=" << count << '\n';
     }
 
-    void finish() {
-        if (!worker_.joinable()) return;
-        worker_.request_stop();
-        worker_.join();
+    void published() {
+        std::lock_guard lock(mutex_);
+        published_ = true;
+        log_event("PUBLISHED", "结果文件已提交 written=" + std::to_string(written.load()) +
+                  " bytes=" + std::to_string(output_bytes.load()));
+    }
+
+    void finish(bool ok, const std::string& error, const Stats& stats, double elapsed) {
+        if (worker_.joinable()) {
+            worker_.request_stop();
+            worker_.join();
+        }
         end_line();
+        if (ok) {
+            log_event("COMPLETED", "已完成 parsed=" + std::to_string(stats.parsed_triples.load()) +
+                      " written=" + std::to_string(stats.written.load()) +
+                      " duplicates=" + std::to_string(stats.duplicates.load()) +
+                      " elapsed=" + progress_time(static_cast<uint64_t>(elapsed)));
+        } else {
+            log_event("FAILED", "失败 phase=" + phase_ + " published=" + (published_ ? "yes" : "no") +
+                      " written=" + std::to_string(written.load()) + " error=" + error);
+        }
     }
 
     std::atomic<uint64_t> done{0}, files{0}, chunks{0}, sorting{0}, spilling{0}, written{0}, output_bytes{0};
     std::atomic<uint64_t> matched{0};
 private:
+    void log_event(std::string_view event, std::string_view detail) {
+        if (!log_.is_open()) return;
+        log_ << now_iso() << ' ' << event << ' ';
+        for (char ch : detail) {
+            if (ch == '\n') log_ << "\\n";
+            else if (ch == '\r') log_ << "\\r";
+            else log_.put(ch);
+        }
+        log_ << std::endl;  // Keep the last phase even if the process is killed.
+        if (!log_) {
+            log_.close();
+            end_line();
+            std::cerr << "警告: 去重日志写入失败 " << log_path_ << '\n';
+        }
+    }
+
     static int terminal_width() {
 #ifdef _WIN32
         CONSOLE_SCREEN_BUFFER_INFO info;
@@ -81,7 +146,8 @@ private:
         previous_cells_ = 0;
     }
 
-    void print() {
+    void print(bool log_now, bool console = true) {
+        if (!log_now && quiet_) return;
         auto secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
         uint64_t bytes = done.load();
         double speed = secs > 0 ? (bytes - initial_) / secs : 0;
@@ -106,6 +172,11 @@ private:
         }
         s << " 用时 " << elapsed;
         std::string line = s.str();
+        if (log_now) {
+            log_event("PROGRESS", line);
+            last_log_ = std::chrono::steady_clock::now();
+        }
+        if (quiet_ || !console) return;
         const int columns = terminal_width();
         if (columns <= 0) {
             std::cerr << line << '\n';
@@ -161,6 +232,10 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable_any wake_;
     std::string phase_;
+    std::ofstream log_;
+    std::string log_path_;
+    bool quiet_ = false, published_ = false;
+    std::chrono::steady_clock::time_point last_log_{};
     size_t previous_cells_ = 0;
     bool live_ = false;
     uint64_t total_ = 0, initial_ = 0;
