@@ -12,6 +12,52 @@ import tempfile
 import time
 
 
+def exercise_line_boundaries(binary, root):
+    """Fields, source text and line number must come from one physical line."""
+    app = root / "app"
+    app.mkdir()
+    exe = Path(shutil.copy2(binary, app))
+    source = root / "stations.txt"
+    other = root / "other.txt"
+    empty = root / "empty.txt"
+    empty.touch()
+    first = b"alpha:site:" + b"1" * (256 * 1024 - 1 - len(b"alpha:site:"))
+    huge = b"beta:site:" + b"2" * (512 * 1024 + 7)
+    # CR at the end of the 256 KiB read, LF at the start of the next.
+    source.write_bytes(first + b"\r\nbroken:only\rgamma:site:3\r\r\n" + huge +
+                       b"\nalpha:site:4:tail\rgamma:site:3\r\nlast:site:5")
+    other.write_bytes(b"6\nzeta:site:7\r\nnot-a-record\r")
+    expected = {
+        first: (source, 1), b"gamma:site:3": (source, 3), huge: (source, 5),
+        b"alpha:site:4:tail": (source, 6), b"last:site:5": (source, 8), b"zeta:site:7": (other, 2),
+    }
+    for mode, options in [("dedupe", ["--resume", "--memory", "16M"]), ("scan", ["-k", "site"])]:
+        for fmt in ("txt", "jsonl"):
+            output = root / f"{mode}.{fmt}"
+            report = root / f"{mode}.json"
+            cmd = [exe, mode, "-p", source, "-p", other, "-p", empty, "--threads", "2",
+                   "--output-dir", root, "-o", output.name, "--summary", report, "--quiet", *options]
+            if fmt == "jsonl":
+                cmd.extend(["--columns", "full"])
+            subprocess.run(cmd, cwd=root, check=True, timeout=30)
+            rows = output.read_bytes().splitlines()
+            if fmt == "txt":
+                assert len(rows) == len(expected) and set(rows) == expected.keys(), (mode, len(rows))
+            else:
+                assert len(rows) == len(expected), (mode, len(rows))
+                for line in rows:
+                    row = json.loads(line)
+                    original = ":".join(row[key] for key in ("A", "B", "C"))
+                    assert original == row["source_line"]
+                    path, number = expected[original.encode()]
+                    assert row["file"] == path.as_posix() and row["line"] == number
+            stats = json.loads(report.read_bytes())
+            assert stats["files_scanned"] == 3 and stats["bytes_scanned"] == source.stat().st_size + other.stat().st_size
+            if mode == "dedupe":
+                assert stats["lines_read"] == 11 and stats["skipped_lines"] == 4
+                assert stats["duplicates_removed"] == 1
+
+
 def exercise_resume(binary, root):
     data = root / "data"
     data.mkdir()
@@ -56,7 +102,7 @@ def exercise_resume(binary, root):
     logs = {}
 
     def new_log():
-        added = set(app.glob("*.log")) - {notes} - logs.keys()
+        added = set(app.glob("dedupe-*.log")) - {notes} - logs.keys()
         assert len(added) == 1, added
         path = added.pop()
         logs[path] = raw = path.read_bytes()
@@ -171,6 +217,8 @@ def exercise_resume(binary, root):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        exercise_line_boundaries(Path(sys.argv[1]).resolve(), Path(temp))
     with tempfile.TemporaryDirectory() as temp:
         exercise_resume(Path(sys.argv[1]).resolve(), Path(temp))
     print("resume test ok")

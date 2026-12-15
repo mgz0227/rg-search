@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
+#include <cmath>
 #include <condition_variable>
 #include <cctype>
 #include <cerrno>
@@ -19,12 +21,14 @@
 #include <iomanip>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <map>
 #include <stdexcept>
 #include <optional>
 #include <queue>
 #include <regex>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -41,7 +45,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "shell32.lib")
 #else
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -65,24 +71,23 @@ namespace fs = std::filesystem;
 #endif
 static constexpr const char* APP_VERSION = RGS_VERSION;
 
+enum class Mode { Menu, Scan, Dedupe, Split, Gui, Help, Version, SelfTest };
+
 struct Args {
-    bool help = false;
-    bool version = false;
-    bool self_test = false;
+    Mode mode = Mode::Scan;
     bool interactive = false;
-    bool gui = false;
-    bool scan = false;
-    bool dedupe_only = false;
     bool resume = false;
-    bool dedupe_interactive = false;
     std::vector<std::string> paths;
     std::vector<std::string> keywords;
     std::vector<std::string> keyword_files;
     std::string field = "B";          // ANY, A, B, C
-    std::string format = "csv";       // csv, txt, jsonl
+    std::string format;               // csv, txt, jsonl, or infer from output
     std::string columns = "abc";      // abc, full
     std::string parse_mode = "urlpath"; // simple, url, urlpath
-    std::string output = "rg_abc_results.csv";
+    std::string output;
+    std::string output_dir;
+    std::string split_prefix;
+    std::string split_size = "1G";
     std::string summary = "";
     bool regex = false;
     bool ignore_case = false;
@@ -113,6 +118,7 @@ struct Stats {
     std::atomic<uint64_t> written{0};
     std::atomic<uint64_t> duplicates{0};
     std::atomic<uint64_t> errors{0};
+    uint64_t parts = 0, oversized_lines = 0, output_bytes = 0;
 };
 
 struct TripleView {
@@ -159,14 +165,6 @@ static std::string_view trim_view(std::string_view sv) {
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
     return sv;
-}
-
-static bool iequals_ascii(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (lower_ascii_char(a[i]) != lower_ascii_char(b[i])) return false;
-    }
-    return true;
 }
 
 static bool starts_with(std::string_view s, std::string_view p) {
@@ -225,10 +223,15 @@ static bool wildcard_match_impl(std::string_view pat, std::string_view str, bool
     return p == pat.size();
 }
 
+static std::string path_generic_utf8(const fs::path& path) {
+    const auto text = path.generic_u8string();
+    return {text.begin(), text.end()};
+}
+
 static bool wildcard_match_any(const std::vector<std::string>& patterns, const fs::path& p) {
     if (patterns.empty()) return true;
-    std::string full = p.generic_string();
-    std::string name = p.filename().generic_string();
+    std::string full = path_generic_utf8(p);
+    std::string name = path_generic_utf8(p.filename());
     for (const auto& pat : patterns) {
         if (wildcard_match_impl(pat, full, false) || wildcard_match_impl(pat, name, false)) return true;
     }
@@ -237,8 +240,8 @@ static bool wildcard_match_any(const std::vector<std::string>& patterns, const f
 
 static bool wildcard_excluded(const std::vector<std::string>& patterns, const fs::path& p) {
     if (patterns.empty()) return false;
-    std::string full = p.generic_string();
-    std::string name = p.filename().generic_string();
+    std::string full = path_generic_utf8(p);
+    std::string name = path_generic_utf8(p.filename());
     for (const auto& pat : patterns) {
         if (wildcard_match_impl(pat, full, false) || wildcard_match_impl(pat, name, false)) return true;
         // A bare directory/file name exclude also works by substring on normalized path.
@@ -262,6 +265,7 @@ static std::vector<std::string> split_list(const std::string& text, char delim) 
 
 static std::vector<std::string> load_keywords_from_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("无法打开关键词文件: " + path_generic_utf8(path));
     std::vector<std::string> out;
     std::string line;
     while (std::getline(in, line)) {
@@ -272,47 +276,28 @@ static std::vector<std::string> load_keywords_from_file(const std::string& path)
     return out;
 }
 
-static size_t parse_size(std::string text) {
-    text = trim_copy(text);
-    if (text.empty()) return 0;
-    char suffix = 0;
-    if (!std::isdigit(static_cast<unsigned char>(text.back()))) {
-        suffix = static_cast<char>(std::toupper(static_cast<unsigned char>(text.back())));
-        text.pop_back();
+static size_t parse_size(std::string_view input, size_t default_unit = 1) {
+    const auto text = trim_view(input);
+    const auto invalid = [&] { return std::invalid_argument("无效大小，请填写字节数或 512M、1.5G 等大小: " + std::string(input)); };
+    const auto n = text.find_first_not_of("0123456789.");
+    const auto number = text.substr(0, n);
+    if (number.empty()) throw invalid();
+    const auto suffix = lower_ascii(trim_copy(text.substr(number.size())));
+    size_t unit = default_unit;
+    if (suffix == "b") unit = 1;
+    else if (!suffix.empty()) {
+        const auto power = std::string_view("kmgt").find(suffix.front());
+        if (power == std::string_view::npos || (suffix.size() > 1 && suffix.substr(1) != "b" && suffix.substr(1) != "ib"))
+            throw invalid();
+        unit = 1ULL << (10 * (power + 1));
     }
     double value = 0;
-    try { value = std::stod(text); } catch (...) { return 0; }
-    double mult = 1.0;
-    if (suffix == 'K') mult = 1024.0;
-    else if (suffix == 'M') mult = 1024.0 * 1024.0;
-    else if (suffix == 'G') mult = 1024.0 * 1024.0 * 1024.0;
-    return static_cast<size_t>(value * mult);
-}
-
-static size_t parse_memory_size_or_mb(std::string text) {
-    text = trim_copy(text);
-    if (text.empty()) return 0;
-    bool has_suffix = !std::isdigit(static_cast<unsigned char>(text.back()));
-    size_t value = parse_size(text);
-    if (!has_suffix && value > 0) value *= 1024ull * 1024ull;
-    return value;
-}
-
-static std::string csv_escape(std::string_view v) {
-    bool quote = false;
-    for (char ch : v) {
-        if (ch == ',' || ch == '"' || ch == '\n' || ch == '\r') { quote = true; break; }
-    }
-    if (!quote) return std::string(v);
-    std::string out;
-    out.reserve(v.size() + 4);
-    out.push_back('"');
-    for (char ch : v) {
-        if (ch == '"') out += "\"\"";
-        else out.push_back(ch);
-    }
-    out.push_back('"');
-    return out;
+    const auto end = number.data() + number.size();
+    const auto parsed = std::from_chars(number.data(), end, value, std::chars_format::fixed);
+    const double bytes = value * unit;
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(bytes) ||
+        bytes >= std::ldexp(1.0, std::numeric_limits<size_t>::digits) || (value > 0 && bytes < 1)) throw invalid();
+    return static_cast<size_t>(bytes);
 }
 
 static std::string json_escape(std::string_view v) {
@@ -440,6 +425,10 @@ static fs::path make_temp_output_path(const fs::path& output) {
 }
 
 static bool is_checkpoint_dir(const fs::path& p) {
+    if (p.filename().string().starts_with(".rgs-split.tmp.")) {
+        static const std::regex staging(R"(\.rgs-split\.tmp\.\d+\.-?\d+)");
+        return std::regex_match(p.filename().string(), staging);
+    }
     if (p.extension() != ".rgs-resume") return false;
     std::error_code ec;
     return fs::exists(p / ".rgs-owner", ec) || fs::exists(p / ".rgs-owner-keep", ec);
@@ -448,6 +437,30 @@ static bool is_checkpoint_dir(const fs::path& p) {
 static std::string path_utf8(const fs::path& path) {
     const auto text = path.u8string();
     return {text.begin(), text.end()};
+}
+
+static std::string native_path(std::string_view text) {
+#ifdef _WIN32
+    fs::path path(std::u8string(text.begin(), text.end()));
+    const auto native = path.string();
+    if (fs::path(native) != path) throw std::runtime_error("当前 Windows 代码页不能完整表示此路径。");
+    return native;
+#else
+    return std::string(text);
+#endif
+}
+
+static std::string wizard_path(std::string_view text) {
+    if (text.size() >= 2 && text.front() == '"' && text.back() == '"')
+        text = text.substr(1, text.size() - 2);
+    return native_path(text);
+}
+
+static std::string display_path(const fs::path& path) {
+    if (path.empty()) return "-";
+    std::error_code ec;
+    const auto absolute = fs::absolute(path, ec);
+    return path_utf8(ec ? path : absolute.lexically_normal());
 }
 
 // Windows can embed a system-code-page message between UTF-8 text and file paths.
@@ -512,11 +525,16 @@ static fs::path executable_directory(std::error_code& ec) {
 #endif
 }
 
-static bool is_dedupe_log(const fs::path& p) {
+static bool is_task_log(const fs::path& p) {
     if (p.extension() != ".log") return false;
     const auto name = path_utf8(p.filename());
-    if (!name.starts_with("dedupe-")) return false;
-    static const std::regex generated(R"(dedupe-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d+--?\d+\.log)");
+    if (name == "rgs-summary.log") {
+        std::ifstream input(p, std::ios::binary);
+        char header[11];
+        return input.read(header, sizeof(header)) && std::string_view(header, sizeof(header)) == "rgs-native ";
+    }
+    if (!name.starts_with("dedupe-") && !name.starts_with("scan-") && !name.starts_with("split-")) return false;
+    static const std::regex generated(R"((dedupe|scan|split)-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d+--?\d+\.log)");
     if (!std::regex_match(name, generated)) return false;
 
     // Match a run log even after it has been moved. A similarly named data file is still input.
@@ -676,6 +694,21 @@ static std::optional<TripleView> parse_triple(std::string_view line, const std::
     return parse_urlpath(line);
 }
 
+struct TextLine {
+    std::string_view text;
+    size_t ending;
+    size_t bytes() const { return text.size() + ending; }
+};
+
+// Split before parsing or normalizing. CR is a boundary even without LF.
+static TextLine next_text_line(std::string_view input) {
+    const auto end = std::find_if(input.begin(), input.end(), [](char c) { return c == '\n' || c == '\r'; });
+    if (end == input.end()) return {input, 0};
+    const auto length = static_cast<size_t>(end - input.begin());
+    const bool crlf = *end == '\r' && length + 1 < input.size() && input[length + 1] == '\n';
+    return {input.substr(0, length), crlf ? 2u : 1u};
+}
+
 class MappedFile {
 public:
     MappedFile() = default;
@@ -690,7 +723,8 @@ public:
                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (file_ == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER sz;
-        if (!GetFileSizeEx(file_, &sz) || sz.QuadPart <= 0) return false;
+        if (!GetFileSizeEx(file_, &sz) || sz.QuadPart < 0) return false;
+        if (!sz.QuadPart) return true;
         size_ = static_cast<size_t>(sz.QuadPart);
         mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!mapping_) return false;
@@ -700,7 +734,8 @@ public:
         fd_ = ::open(path.c_str(), O_RDONLY);
         if (fd_ < 0) return false;
         struct stat st{};
-        if (::fstat(fd_, &st) != 0 || st.st_size <= 0) return false;
+        if (::fstat(fd_, &st) != 0 || st.st_size < 0) return false;
+        if (!st.st_size) return true;
         size_ = static_cast<size_t>(st.st_size);
         void* p = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
         if (p == MAP_FAILED) {
@@ -737,6 +772,9 @@ private:
 #endif
 };
 
+#include "output_options.h"
+#include "task_progress.h"
+
 class Writer {
 public:
     explicit Writer(const Args& args) : args_(args), final_path_(args.output) {}
@@ -765,12 +803,20 @@ public:
 
     void write(const TripleView& t, std::string_view file, uint64_t line_no, std::string_view source_line, const std::string& matches) {
         if (args_.format == "csv") {
+            csv_field(t.a);
+            append({","});
+            csv_field(t.b);
+            append({","});
+            csv_field(t.c);
             if (args_.columns == "full") {
-                append({csv_escape(t.a), ",", csv_escape(t.b), ",", csv_escape(t.c), ",", csv_escape(file),
-                        ",", std::to_string(line_no), ",", csv_escape(source_line), ",", csv_escape(matches), "\n"});
-            } else {
-                append({csv_escape(t.a), ",", csv_escape(t.b), ",", csv_escape(t.c), "\n"});
+                append({","});
+                csv_field(file);
+                append({",", std::to_string(line_no), ","});
+                csv_field(source_line);
+                append({","});
+                csv_field(matches);
             }
+            append({"\n"});
         } else if (args_.format == "jsonl") {
             if (args_.columns == "full") {
                 append({"{\"A\":\"", json_escape(t.a), "\",\"B\":\"", json_escape(t.b),
@@ -815,6 +861,25 @@ public:
 
 private:
     static constexpr size_t batch_bytes = 1U << 20;
+
+    void csv_field(std::string_view value) {
+        const auto quote = std::find_if(value.begin(), value.end(), [](char ch) {
+            return ch == ',' || ch == '"' || ch == '\n' || ch == '\r';
+        });
+        if (quote == value.end()) {
+            append({value});
+            return;
+        }
+        append({"\""});
+        while (!value.empty()) {
+            const auto pos = value.find('"');
+            append({value.substr(0, pos)});
+            if (pos == value.npos) break;
+            append({"\"\""});
+            value.remove_prefix(pos + 1);
+        }
+        append({"\""});
+    }
 
     void flush_batch() {
         if (!batch_.empty()) {
@@ -869,19 +934,14 @@ public:
     }
 
     bool field_matches(const TripleView& t, std::string* matches) const {
-        if (args_.regex) return regex_match_fields(t, matches);
-        return fixed_match_fields(t, matches);
+        const std::array values{t.a, t.b, t.c};
+        std::span<const std::string_view> fields(values);
+        if (args_.field.size() == 1) fields = fields.subspan(args_.field[0] - 'A', 1);
+        if (args_.regex) return regex_match_fields(fields, matches);
+        return fixed_match_fields(fields, matches);
     }
 private:
-    std::vector<std::string_view> selected_fields(const TripleView& t) const {
-        if (iequals_ascii(args_.field, "A")) return {t.a};
-        if (iequals_ascii(args_.field, "B")) return {t.b};
-        if (iequals_ascii(args_.field, "C")) return {t.c};
-        return {t.a, t.b, t.c};
-    }
-
-    bool fixed_match_fields(const TripleView& t, std::string* matches) const {
-        auto fields = selected_fields(t);
+    bool fixed_match_fields(std::span<const std::string_view> fields, std::string* matches) const {
         bool any = false;
         if (args_.keep_matches && matches) matches->clear();
         for (size_t i = 0; i < fixed_.size(); ++i) {
@@ -907,8 +967,7 @@ private:
         return any;
     }
 
-    bool regex_match_fields(const TripleView& t, std::string* matches) const {
-        auto fields = selected_fields(t);
+    bool regex_match_fields(std::span<const std::string_view> fields, std::string* matches) const {
         bool any = false;
         if (args_.keep_matches && matches) matches->clear();
         for (size_t i = 0; i < regexes_.size(); ++i) {
@@ -942,41 +1001,109 @@ private:
     std::vector<bool> regex_match_all_;
 };
 
+struct InputFiles {
+    std::vector<fs::path> paths;
+    uint64_t bytes = 0;
+};
+
+static InputFiles collect_files(const Args& args, Stats& stats, TaskProgress& progress, const fs::path& temp = {}) {
+    progress.phase("枚举输入文件");
+    const fs::path output(args.output);
+    const auto output_key = normalized_path_key(output);
+    const auto summary_key = args.summary.empty() ? "" : normalized_path_key(args.summary);
+    const auto temp_key = temp.empty() ? "" : normalized_path_key(temp);
+    const auto temp_prefix = temp_key + "/";
+    InputFiles files;
+    auto add = [&](const fs::directory_entry& entry) {
+        const auto& path = entry.path();
+        ++stats.files_seen;
+        if (!wildcard_match_any(args.include_globs, path) || wildcard_excluded(args.exclude_globs, path)) return;
+        const auto key = normalized_path_key(path);
+        if (key == output_key || key == summary_key || (!temp_key.empty() && key.starts_with(temp_prefix)) ||
+            looks_like_output_temp_file(path, output) || is_task_log(path)) return;
+        std::error_code ec;
+        const auto size = entry.file_size(ec);
+        if (!ec) {
+            if (args.max_filesize && size > args.max_filesize) return;
+            files.bytes += size;
+        }
+        files.paths.push_back(path);
+        progress.matched = files.paths.size();
+    };
+    for (const auto& raw : args.paths) {
+        std::error_code ec;
+        const fs::directory_entry root(fs::path(raw), ec);
+        if (ec || !root.exists()) throw std::runtime_error("无法访问输入路径: " + path_utf8(raw));
+        if (root.is_regular_file(ec)) {
+            add(root);
+        } else if (root.is_directory(ec) && !is_checkpoint_dir(root.path())) {
+            fs::recursive_directory_iterator it(root.path(), fs::directory_options::skip_permission_denied, ec), end;
+            while (it != end) {
+                const auto& path = it->path();
+                if (it->is_directory(ec)) {
+                    if (is_checkpoint_dir(path) || (!temp_key.empty() && normalized_path_key(path) == temp_key) ||
+                        wildcard_excluded(args.exclude_globs, path)) it.disable_recursion_pending();
+                } else if (it->is_regular_file(ec)) {
+                    add(*it);
+                }
+                it.increment(ec);
+            }
+        }
+    }
+    return files;
+}
+
 class Scanner {
 public:
-    explicit Scanner(Args args) : args_(std::move(args)), matcher_(args_) {}
+    Scanner(Args args, TaskProgress& progress) : args_(std::move(args)), matcher_(args_), progress_(progress) {}
 
     bool run(Stats& stats, std::string* error_message = nullptr) {
         start_ = std::chrono::steady_clock::now();
         if (args_.threads == 0) args_.threads = std::max(1u, std::thread::hardware_concurrency());
         if (!validate(error_message)) return false;
-        std::vector<fs::path> files = collect_files(stats);
+        auto [files, input_bytes] = collect_files(args_, stats, progress_);
         if (files.empty()) {
             if (error_message) *error_message = "No input files matched the filters.";
             return false;
         }
+        progress_.phase("打开输出文件");
         Writer writer(args_);
         if (!writer.open()) {
             if (error_message) *error_message = "Cannot open output file: " + args_.output;
             return false;
         }
         writer_ = &writer;
+        progress_.phase("扫描", input_bytes);
         std::atomic<size_t> index{0};
         unsigned nthreads = std::min<unsigned>(args_.threads, static_cast<unsigned>(files.size()));
-        std::vector<std::thread> workers;
+        std::exception_ptr failure;
+        std::vector<std::jthread> workers;
         for (unsigned i = 0; i < nthreads; ++i) {
-            workers.emplace_back([&, i]() {
-                while (true) {
-                    if (stop_.load(std::memory_order_relaxed)) break;
-                    size_t pos = index.fetch_add(1, std::memory_order_relaxed);
-                    if (pos >= files.size()) break;
-                    scan_file(files[pos], stats);
+            workers.emplace_back([&] {
+                try {
+                    while (!stop_.load(std::memory_order_relaxed)) {
+                        const auto pos = index.fetch_add(1, std::memory_order_relaxed);
+                        if (pos >= files.size()) break;
+                        scan_file(files[pos], stats);
+                        ++progress_.files;
+                    }
+                } catch (...) {
+                    stop_ = true;
+                    std::lock_guard lock(write_mutex_);
+                    if (!failure) failure = std::current_exception();
                 }
             });
         }
-        for (auto& t : workers) t.join();
+        workers.clear();
+        if (failure) std::rethrow_exception(failure);
+        progress_.phase("提交输出");
+        stats.output_bytes = writer.output_size();
+        progress_.output_bytes = stats.output_bytes;
         if (!writer.close_and_commit(error_message)) return false;
+        progress_.published();
+        if (!args_.no_summary && !args_.summary.empty()) progress_.phase("写入摘要");
         write_summary(stats, files.size());
+        progress_.phase("完成");
         return true;
     }
 
@@ -1006,83 +1133,31 @@ private:
         return true;
     }
 
-    std::vector<fs::path> collect_files(Stats& stats) {
-        std::vector<fs::path> files;
-        for (const auto& raw : args_.paths) {
-            std::error_code ec;
-            fs::path root(raw);
-            if (!fs::exists(root, ec)) continue;
-            if (fs::is_regular_file(root, ec)) {
-                add_file(root, files, stats);
-            } else if (fs::is_directory(root, ec) && !is_checkpoint_dir(root)) {
-                fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
-                while (it != end) {
-                    const fs::path p = it->path();
-                    std::error_code ec2;
-                    if (it->is_directory(ec2)) {
-                        if (is_checkpoint_dir(p) || wildcard_excluded(args_.exclude_globs, p)) it.disable_recursion_pending();
-                    } else if (it->is_regular_file(ec2)) {
-                        add_file(p, files, stats);
-                    }
-                    it.increment(ec);
-                }
-            }
-        }
-        return files;
-    }
-
-    void add_file(const fs::path& p, std::vector<fs::path>& files, Stats& stats) {
-        if (is_dedupe_log(p)) return;
-        stats.files_seen.fetch_add(1, std::memory_order_relaxed);
-
-        // Never scan the output file, summary file, or stale temporary outputs.
-        // If output lives inside the search directory, reading old/current results
-        // back into the scanner is the most common cause of duplicate-looking rows.
-        fs::path output_path(args_.output);
-        if (!output_path.empty()) {
-            if (same_path_key(p, output_path)) return;
-            if (looks_like_output_temp_file(p, output_path)) return;
-        }
-        if (!args_.summary.empty() && same_path_key(p, fs::path(args_.summary))) return;
-
-        if (!wildcard_match_any(args_.include_globs, p)) return;
-        if (wildcard_excluded(args_.exclude_globs, p)) return;
-        if (args_.max_filesize > 0) {
-            std::error_code ec;
-            auto sz = fs::file_size(p, ec);
-            if (!ec && sz > args_.max_filesize) return;
-        }
-        files.push_back(p);
-    }
-
     void scan_file(const fs::path& path, Stats& stats) {
         MappedFile mf;
-        if (!mf.open_file(path)) { stats.errors.fetch_add(1, std::memory_order_relaxed); return; }
+        if (!mf.open_file(path)) {
+            ++stats.errors;
+            throw std::runtime_error("Cannot open input: " + path_utf8(path));
+        }
         stats.files_scanned.fetch_add(1, std::memory_order_relaxed);
-        stats.bytes_scanned.fetch_add(static_cast<uint64_t>(mf.size()), std::memory_order_relaxed);
         const char* base = mf.data();
-        size_t size = mf.size();
-        size_t pos = 0;
+        const size_t size = mf.size();
+        size_t pos = 0, reported = 0;
         uint64_t line_no = 1;
         std::string file_string;
-        if (args_.columns == "full") file_string = path.generic_string();
+        if (args_.columns == "full") file_string = path_generic_utf8(path);
         while (pos < size && !stop_.load(std::memory_order_relaxed)) {
-            const char* start = base + pos;
-            const void* nlptr = std::memchr(start, '\n', size - pos);
-            size_t len;
-            if (nlptr) len = static_cast<const char*>(nlptr) - start;
-            else len = size - pos;
-            if (len > 0 && start[len - 1] == '\r') --len;
-            std::string_view line(start, len);
-            process_line(line, file_string, line_no, stats);
-            if (args_.limit > 0 && stats.written.load(std::memory_order_relaxed) >= args_.limit) {
-                stop_.store(true, std::memory_order_relaxed);
-                break;
+            const auto line = next_text_line({base + pos, size - pos});
+            process_line(line.text, file_string, line_no, stats);
+            pos += line.bytes();
+            if (pos - reported >= (1U << 20)) {
+                progress_.done += pos - reported;
+                reported = pos;
             }
-            if (!nlptr) break;
-            pos = (static_cast<const char*>(nlptr) - base) + 1;
             ++line_no;
         }
+        progress_.done += pos - reported;
+        stats.bytes_scanned.fetch_add(pos, std::memory_order_relaxed);
     }
 
     void process_line(std::string_view line, const std::string& file_string, uint64_t line_no, Stats& stats) {
@@ -1116,27 +1191,22 @@ private:
             return;
         }
         writer_->write(out_triple, file_string, line_no, line, matches);
+        if (!writer_->good()) throw std::runtime_error("Failed writing output: " + path_utf8(args_.output));
         uint64_t w = stats.written.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (!args_.quiet && args_.progress_every > 0 && w % args_.progress_every == 0) {
-            const double e = elapsed_seconds();
-            std::cerr << "progress written=" << w
-                      << " candidate=" << stats.candidate_lines.load()
-                      << " parsed=" << stats.parsed_triples.load()
-                      << " dup=" << stats.duplicates.load()
-                      << " elapsed=" << std::fixed << std::setprecision(2) << e << "s\n";
-        }
+        progress_.written.store(w, std::memory_order_relaxed);
+        if (args_.limit && w >= args_.limit) stop_ = true;
+        if (!args_.quiet && args_.progress_every && w % args_.progress_every == 0) progress_.report();
     }
 
     void write_summary(const Stats& stats, size_t file_count) {
         if (args_.no_summary || args_.summary.empty()) return;
-        std::ofstream s(args_.summary, std::ios::binary | std::ios::trunc);
-        if (!s) return;
+        std::ostringstream s;
         double elapsed = elapsed_seconds();
         s << "{\n"
           << "  \"version\": \"" << json_escape(APP_VERSION) << "\",\n"
           << "  \"generated_at\": \"" << now_iso() << "\",\n"
           << "  \"mode\": \"abc-native\",\n"
-          << "  \"output\": \"" << json_escape(args_.output) << "\",\n"
+          << "  \"output\": \"" << json_escape(path_utf8(args_.output)) << "\",\n"
           << "  \"format\": \"" << args_.format << "\",\n"
           << "  \"field\": \"" << args_.field << "\",\n"
           << "  \"parse_mode\": \"" << args_.parse_mode << "\",\n"
@@ -1152,10 +1222,12 @@ private:
           << "  \"elapsed_seconds\": " << std::fixed << std::setprecision(3) << elapsed << ",\n"
           << "  \"written_per_second\": " << (elapsed > 0 ? stats.written.load() / elapsed : 0) << "\n"
           << "}\n";
+        save_summary(args_.summary, s.str());
     }
 
     Args args_;
     Matcher matcher_;
+    TaskProgress& progress_;
     Writer* writer_ = nullptr;
     std::mutex write_mutex_;
     DedupeStore dedupe_;
@@ -1170,18 +1242,17 @@ struct DedupeRecord {
     std::string file;
     std::string source_line;
     uint64_t line = 0;
-
-    TripleView view() const {
-        return TripleView{std::string_view(a), std::string_view(b), std::string_view(c)};
-    }
 };
 
 static constexpr auto dedupe_record_less = [](const auto& x, const auto& y) {
     if (x.a != y.a) return x.a < y.a;
     if (x.b != y.b) return x.b < y.b;
     if (x.c != y.c) return x.c < y.c;
-    if (x.file != y.file) return x.file < y.file;
-    return x.line < y.line;
+    if constexpr (requires { x.file; }) {
+        if (x.file != y.file) return x.file < y.file;
+        return x.line < y.line;
+    }
+    return false;
 };
 
 static constexpr auto dedupe_record_equal_abc = [](const auto& x, const auto& y) {
@@ -1210,10 +1281,12 @@ static bool write_record_stream(std::ofstream& out, const auto& r, bool full_col
     if (!write_string_stream(out, r.a)) return false;
     if (!write_string_stream(out, r.b)) return false;
     if (!write_string_stream(out, r.c)) return false;
-    if (full_columns) {
-        if (!write_string_stream(out, r.file)) return false;
-        if (!write_u64_le_stream(out, r.line)) return false;
-        if (!write_string_stream(out, r.source_line)) return false;
+    if constexpr (requires { r.file; }) {
+        if (full_columns) {
+            if (!write_string_stream(out, r.file)) return false;
+            if (!write_u64_le_stream(out, r.line)) return false;
+            if (!write_string_stream(out, r.source_line)) return false;
+        }
     }
     return static_cast<bool>(out);
 }
@@ -1328,11 +1401,14 @@ static uint64_t merge_sorted_chunks(const std::vector<fs::path>& group, bool ful
         size_t i = heap.top();
         heap.pop();
         const auto& row = readers[i].row;
-        if (!unique || !dedupe_record_equal_abc(previous, row)) {
+        // Each chunk is already unique. A single input needs no key copies or comparisons.
+        if (group.size() == 1 || !unique || !dedupe_record_equal_abc(previous, row)) {
             emit(row);
-            previous.a = row.a;
-            previous.b = row.b;
-            previous.c = row.c;
+            if (group.size() > 1) {
+                previous.a = row.a;
+                previous.b = row.b;
+                previous.c = row.c;
+            }
             ++unique;
         }
         if (progress) {
@@ -1349,48 +1425,23 @@ static uint64_t merge_sorted_chunks(const std::vector<fs::path>& group, bool ful
 }
 
 #include "dedupe_checkpoint.h"
-#include "dedupe_progress.h"
 
 class DirectoryDeduper {
 public:
-    explicit DirectoryDeduper(Args args) : args_(std::move(args)) {}
+    DirectoryDeduper(Args args, TaskProgress& progress) : args_(std::move(args)), progress_(progress) {}
     ~DirectoryDeduper() { if (!args_.resume) cleanup_temp_dir(); }
 
-    bool run(Stats& stats, std::string* error_message = nullptr) {
-        bool ok = false;
-        std::string local_error;
-        if (!error_message) error_message = &local_error;
-        try {
-            ok = run_job(stats, error_message);
-        } catch (const std::exception& e) {
-            *error_message = exception_text(e);
-        }
-        if (!ok) *error_message = diagnostic_utf8(*error_message);
-        progress_.finish(ok, *error_message, stats, elapsed_seconds());
-        return ok;
-    }
-
-private:
-    bool run_job(Stats& stats, std::string* error_message) {
+    bool run(Stats& stats, std::string* error_message) {
         start_ = std::chrono::steady_clock::now();
         if (args_.threads == 0) args_.threads = 1;
-        progress_.start(args_);
-        progress_.phase("准备任务");
         if (!validate(error_message) || !prepare_temp_dir(error_message)) return false;
 
-        progress_.phase("枚举输入文件");
-        auto files = collect_files(stats);
+        auto [files, input_bytes] = collect_files(args_, stats, progress_, temp_root_);
         if (files.empty()) throw std::runtime_error("No input files matched the filters.");
         const size_t lanes = std::min<size_t>(args_.threads, files.size());
         // Logical lanes are part of existing checkpoints. Limit simultaneous workers independently.
         const size_t active = std::min(lanes, std::max<size_t>(1, args_.dedupe_chunk_bytes / (8ULL << 20)));
         const size_t cap = args_.dedupe_chunk_bytes / active;
-        uint64_t input_bytes = 0;
-        for (const auto& p : files) {
-            std::error_code ec;
-            auto bytes = fs::file_size(p, ec);
-            if (!ec) input_bytes += bytes;
-        }
         std::vector<ScanCursor> cursors(lanes);
         for (size_t i = 0; i < lanes; ++i) cursors[i].file = i;
         std::string snapshot;
@@ -1416,20 +1467,24 @@ private:
         for (size_t w = 0; w < active; ++w) {
             workers.emplace_back([&] {
                 try {
-                    for (size_t lane = next_lane++; lane < lanes && !fatal_.load(); lane = next_lane++) {
-                        auto& cursor = cursors[lane];
-                        std::vector<DedupeRecord> rows;
-                        size_t heap_bytes = 0, since_checkpoint = 0;
-                        bool advanced = false;
-                        while (cursor.file < files.size() && !fatal_.load()) {
-                            scan_file(files[cursor.file], lane, cursor, rows, heap_bytes, since_checkpoint, cap, stats);
-                            cursor.file = args_.resume ? cursor.file + lanes : next_file.fetch_add(1);
-                            cursor.offset = cursor.line = 0;
-                            ++progress_.files;
-                            advanced = true;
+                    auto scan = [&](auto rows) {
+                        for (size_t lane = next_lane++; lane < lanes && !fatal_.load(); lane = next_lane++) {
+                            auto& cursor = cursors[lane];
+                            size_t heap_bytes = 0, since_checkpoint = 0;
+                            bool advanced = false;
+                            while (cursor.file < files.size() && !fatal_.load()) {
+                                scan_file(files[cursor.file], lane, cursor, rows, heap_bytes, since_checkpoint, cap, stats);
+                                cursor.file = args_.resume ? cursor.file + lanes : next_file.fetch_add(1);
+                                cursor.offset = cursor.line = 0;
+                                ++progress_.files;
+                                advanced = true;
+                            }
+                            if (advanced && !fatal_.load()) flush_chunk(lane, cursor, rows, heap_bytes);
                         }
-                        if (advanced && !fatal_.load()) flush_chunk(lane, cursor, rows, heap_bytes);
-                    }
+                    };
+                    // ABC output never needs the file, original line or line number in memory.
+                    if (args_.columns == "full") scan(std::vector<DedupeRecord>{});
+                    else scan(std::vector<OwnedTriple>{});
                 } catch (const std::exception& e) {
                     set_fatal(exception_text(e), error_message);
                 }
@@ -1483,6 +1538,7 @@ private:
         if (!writer.close_and_commit(error_message)) return false;
         progress_.published();
         stats.written = written;
+        stats.output_bytes = writer.output_size();
         stats.duplicates = stats.parsed_triples.load() - unique;
         if (!args_.no_summary && !args_.summary.empty()) progress_.phase("写入摘要");
         write_summary(stats, files.size(), unique, final_chunks.size(), depth);
@@ -1503,8 +1559,6 @@ public:
 
 private:
     bool validate(std::string* err) {
-        if (!args_.summary.empty() && same_path_key(args_.output, args_.summary))
-            throw std::runtime_error("Output and summary require different files.");
         if (args_.paths.empty()) { if (err) *err = "No path provided."; return false; }
         std::string fmt = lower_ascii(args_.format);
         if (!(fmt == "csv" || fmt == "txt" || fmt == "jsonl")) { if (err) *err = "format must be csv/txt/jsonl"; return false; }
@@ -1518,7 +1572,7 @@ private:
         if (args_.merge_fan_in < 2) args_.merge_fan_in = 2;
         if (args_.merge_fan_in > 1024) args_.merge_fan_in = 1024;
         if (args_.dedupe_chunk_bytes < 16ULL * 1024ULL * 1024ULL) args_.dedupe_chunk_bytes = 16ULL * 1024ULL * 1024ULL;
-        if (args_.dedupe_interactive) {
+        if (args_.interactive) {
             fs::path output(args_.output);
             const auto parent = output.parent_path();
             std::error_code ec;
@@ -1532,8 +1586,7 @@ private:
     bool prepare_temp_dir(std::string* error_message) {
         if (args_.resume) {
             fs::path output(args_.output);
-            auto base = args_.temp_dir.empty() ? output.parent_path() : fs::path(args_.temp_dir);
-            temp_root_ = base / (output.filename().string() + ".rgs-resume");
+            temp_root_ = checkpoint_path(output, args_.temp_dir);
             if (starts_with(normalized_path_key(output), normalized_path_key(temp_root_) + "/"))
                 throw std::runtime_error("Output must be outside the checkpoint directory.");
             if (!args_.summary.empty() && (same_path_key(args_.summary, temp_root_) ||
@@ -1568,59 +1621,6 @@ private:
         }
     }
 
-    std::vector<fs::path> collect_files(Stats& stats) {
-        std::vector<fs::path> files;
-        for (const auto& raw : args_.paths) {
-            std::error_code ec;
-            fs::path root(raw);
-            if (!fs::exists(root, ec)) continue;
-            if (fs::is_regular_file(root, ec)) {
-                add_file(root, files, stats);
-            } else if (fs::is_directory(root, ec) && !is_checkpoint_dir(root)) {
-                fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
-                while (it != end) {
-                    const fs::path p = it->path();
-                    std::error_code ec2;
-                    if (it->is_directory(ec2)) {
-                        if (is_checkpoint_dir(p) || same_path_key(p, temp_root_) || wildcard_excluded(args_.exclude_globs, p))
-                            it.disable_recursion_pending();
-                    } else if (it->is_regular_file(ec2)) {
-                        add_file(p, files, stats);
-                    }
-                    it.increment(ec);
-                }
-            }
-        }
-        return files;
-    }
-
-    void add_file(const fs::path& p, std::vector<fs::path>& files, Stats& stats) {
-        if (is_dedupe_log(p)) return;
-        stats.files_seen.fetch_add(1, std::memory_order_relaxed);
-
-        fs::path output_path(args_.output);
-        if (!output_path.empty()) {
-            if (same_path_key(p, output_path)) return;
-            if (looks_like_output_temp_file(p, output_path)) return;
-        }
-        if (!args_.summary.empty() && same_path_key(p, fs::path(args_.summary))) return;
-        if (!temp_root_.empty()) {
-            std::string full = normalized_path_key(p);
-            std::string tmp = normalized_path_key(temp_root_);
-            if (starts_with(full, tmp + "/")) return;
-        }
-
-        if (!wildcard_match_any(args_.include_globs, p)) return;
-        if (wildcard_excluded(args_.exclude_globs, p)) return;
-        if (args_.max_filesize > 0) {
-            std::error_code ec;
-            auto sz = fs::file_size(p, ec);
-            if (!ec && sz > args_.max_filesize) return;
-        }
-        files.push_back(p);
-        progress_.matched = files.size();
-    }
-
     void set_fatal(const std::string& msg, std::string* error_message) {
         bool expected = false;
         if (fatal_.compare_exchange_strong(expected, true)) {
@@ -1629,26 +1629,35 @@ private:
         }
     }
 
-    void scan_file(const fs::path& path, size_t lane, ScanCursor& cursor, std::vector<DedupeRecord>& rows,
+    template<typename Row>
+    void scan_file(const fs::path& path, size_t lane, ScanCursor& cursor, std::vector<Row>& rows,
                    size_t& memory, size_t& since_checkpoint, size_t cap, Stats& stats) {
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         if (!in) {
-            if (args_.resume) throw std::runtime_error("Cannot open input: " + path.string());
-            stats.errors.fetch_add(1);
-            return;
+            ++stats.errors;
+            throw std::runtime_error("Cannot open input: " + path_utf8(path));
         }
         const auto end = in.tellg();
         if (end < 0) throw std::runtime_error("Cannot determine input size: " + path.string());
         const auto size = static_cast<uint64_t>(end);
         if (cursor.offset > size) throw std::runtime_error("Input shortened: " + path.string());
-        if (!size) return;
-        in.seekg(static_cast<std::streamoff>(cursor.offset));
+        if (!size) {
+            ++cursor.files;
+            return;
+        }
+        if (cursor.offset && cursor.offset < size) {
+            in.seekg(static_cast<std::streamoff>(cursor.offset - 1));
+            const auto previous = in.get();
+            if (previous != '\n' && (previous != '\r' || in.peek() == '\n'))
+                throw std::runtime_error("断点不在完整行的边界，停止续跑: " + path_utf8(path));
+        } else {
+            in.seekg(static_cast<std::streamoff>(cursor.offset));
+        }
         if (!in) throw std::runtime_error("Cannot seek input: " + path.string());
-        const bool full = args_.columns == "full";
-        const std::string file = full ? path.generic_string() : "";
-        auto consume = [&](std::string_view line, bool newline) {
-            const size_t consumed = line.size() + newline;
-            if (line.ends_with('\r')) line.remove_suffix(1);
+        constexpr bool full = requires(Row row) { row.file; };
+        const std::string file = full ? path_generic_utf8(path) : "";
+        auto consume = [&](std::string_view line, size_t ending) {
+            const size_t consumed = line.size() + ending;
             ++cursor.line;
             ++cursor.lines;
             if (auto parsed = parse_triple(line, args_.parse_mode)) {
@@ -1659,19 +1668,19 @@ private:
                     r.a = std::move(fields.a);
                     r.b = std::move(fields.b);
                     r.c = std::move(fields.c);
-                    if (full) {
+                    if constexpr (full) {
                         r.file = file;
                         r.line = cursor.line;
                         r.source_line = line;
+                        memory += string_heap_bytes(r.file) + string_heap_bytes(r.source_line);
                     }
                     memory += string_heap_bytes(r.a) + string_heap_bytes(r.b) + string_heap_bytes(r.c);
-                    if (full) memory += string_heap_bytes(r.file) + string_heap_bytes(r.source_line);
                     ++cursor.parsed;
                 }
             }
             since_checkpoint += consumed;
             cursor.offset += consumed;
-            const size_t storage = rows.capacity() * sizeof(DedupeRecord);
+            const size_t storage = rows.capacity() * sizeof(Row);
             // reserve(2*N) temporarily needs both the old N slots and the new 2*N slots.
             const bool growth_would_exceed_cap = rows.size() == rows.capacity() && storage > (cap - std::min(cap, memory)) / 3;
             if (growth_would_exceed_cap || memory + storage >= cap || (args_.resume && since_checkpoint >= cap)) {
@@ -1679,49 +1688,56 @@ private:
                 since_checkpoint = 0;
             }
         };
-        std::vector<char> buffer(std::min<uint64_t>(256 * 1024, size));
+        const size_t block_size = std::min<uint64_t>(256 * 1024, size);
+        std::vector<char> buffer(block_size + 1);
         std::string partial;
         uint64_t remaining = size - cursor.offset;
         while (remaining && !fatal_.load(std::memory_order_relaxed)) {
-            const auto n = static_cast<size_t>(std::min<uint64_t>(remaining, buffer.size()));
-            if (!in.read(buffer.data(), n)) throw std::runtime_error("Cannot read input: " + path.string());
+            auto n = static_cast<size_t>(std::min<uint64_t>(remaining, block_size));
+            if (!in.read(buffer.data(), n)) throw std::runtime_error("Cannot read input: " + path_utf8(path));
             remaining -= n;
+            // Keep a CRLF pair together, including the byte offset saved in a checkpoint.
+            if (remaining && buffer[n - 1] == '\r' && in.peek() == '\n') {
+                if (!in.get(buffer[n++])) throw std::runtime_error("Cannot read input: " + path_utf8(path));
+                --remaining;
+            }
             std::string_view block(buffer.data(), n);
             while (!block.empty()) {
-                const size_t nl = block.find('\n');
-                if (nl == block.npos) {
+                const auto line = next_text_line(block);
+                if (!line.ending && remaining) {
                     partial.append(block);
                     break;
                 }
-                if (partial.empty()) consume(block.substr(0, nl), true);
+                if (partial.empty()) consume(line.text, line.ending);
                 else {
-                    partial.append(block.substr(0, nl));
-                    consume(partial, true);
+                    partial.append(line.text);
+                    consume(partial, line.ending);
                     if (partial.capacity() > buffer.size()) std::string().swap(partial);
                     else partial.clear();
                 }
-                block.remove_prefix(nl + 1);
+                block.remove_prefix(line.bytes());
             }
             progress_.done += n;
         }
-        if (!partial.empty() && !fatal_.load()) consume(partial, false);
         ++cursor.files;
         cursor.bytes += size;
     }
 
-    void flush_chunk(size_t lane, ScanCursor& cursor, std::vector<DedupeRecord>& rows, size_t& memory) {
+    template<typename Row>
+    void flush_chunk(size_t lane, ScanCursor& cursor, std::vector<Row>& rows, size_t& memory) {
         if (rows.empty() && !args_.resume) return;
         const uint64_t id = next_id_.fetch_add(1);
         uint64_t size = 0;
         if (!rows.empty()) {
             ++progress_.sorting;
-            std::sort(rows.begin(), rows.end(), dedupe_record_less);
+            if (!std::is_sorted(rows.begin(), rows.end(), dedupe_record_less))
+                std::sort(rows.begin(), rows.end(), dedupe_record_less);
             --progress_.sorting;
             ++progress_.spilling;
             auto path = chunk_path(temp_root_, id);
             std::ofstream out(path, std::ios::binary | std::ios::trunc);
             out.exceptions(std::ios::failbit | std::ios::badbit);
-            const DedupeRecord* prev = nullptr;
+            const Row* prev = nullptr;
             for (const auto& r : rows) {
                 if (!prev || !dedupe_record_equal_abc(*prev, r)) {
                     write_record_stream(out, r, args_.columns == "full");
@@ -1730,7 +1746,7 @@ private:
             }
             size = static_cast<uint64_t>(out.tellp());
             out.close();
-            std::vector<DedupeRecord>().swap(rows);
+            std::vector<Row>().swap(rows);
             --progress_.spilling;
             memory = 0;
         }
@@ -1794,8 +1810,7 @@ private:
 
     void write_summary(const Stats& stats, size_t file_count, uint64_t unique_total, size_t final_chunks, size_t merge_passes) {
         if (args_.no_summary || args_.summary.empty()) return;
-        std::ofstream s(fs::path(args_.summary), std::ios::binary | std::ios::trunc);
-        if (!s) throw std::runtime_error("Cannot open summary: " + args_.summary);
+        std::ostringstream s;
         double elapsed = elapsed_seconds();
         s << "{\n"
           << "  \"version\": \"" << json_escape(APP_VERSION) << "\",\n"
@@ -1813,20 +1828,20 @@ private:
           << "  \"files_scanned\": " << stats.files_scanned.load() << ",\n"
           << "  \"bytes_scanned\": " << stats.bytes_scanned.load() << ",\n"
           << "  \"lines_read\": " << stats.candidate_lines.load() << ",\n"
+          << "  \"skipped_lines\": " << stats.candidate_lines.load() - stats.parsed_triples.load() << ",\n"
           << "  \"parsed_triples_before_dedupe\": " << stats.parsed_triples.load() << ",\n"
           << "  \"unique_triples\": " << unique_total << ",\n"
           << "  \"written_results\": " << stats.written.load() << ",\n"
           << "  \"duplicates_removed\": " << stats.duplicates.load() << ",\n"
           << "  \"elapsed_seconds\": " << std::fixed << std::setprecision(3) << elapsed << "\n"
           << "}\n";
-        s.close();
-        if (!s) throw std::runtime_error("Cannot write summary: " + args_.summary);
+        save_summary(args_.summary, s.str());
     }
 
     Args args_;
     fs::path temp_root_;
     CheckpointDir checkpoint_;
-    DedupeProgress progress_;
+    TaskProgress& progress_;
     std::map<uint64_t, SortedChunk> chunks_;
     std::mutex chunk_mutex_;
     std::mutex error_mutex_;
@@ -1835,57 +1850,102 @@ private:
     std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
 };
 
-static int run_dedupe_only(Args args) {
-    const bool quiet = args.quiet;
-    const std::string output = args.output;
+#include "txt_split.h"
+
+struct TaskResult {
     Stats stats;
-    std::string err;
-    DirectoryDeduper deduper(std::move(args));
-    bool ok = deduper.run(stats, &err);
-    double elapsed = deduper.elapsed_seconds();
-    if (!ok) {
-        std::cerr << "错误 / Error: " << err << "\n";
-        return 1;
+    std::string error, log_path, summary_path;
+    double elapsed = 0;
+};
+
+static bool run_operation(const Args& args, TaskResult& result, TaskProgress& progress) {
+    if (args.interactive)
+        std::cout << (args.mode == Mode::Split ? "输出目录: " : "输出文件: ") << display_path(args.output) << '\n';
+    if (same_file(args.output, progress.summary_path()) || same_file(args.summary, progress.summary_path()))
+        throw std::invalid_argument("请为输出或摘要选择其他文件，rgs-summary.log 用于任务汇总。");
+    validate_destinations(args);
+    if (args.mode == Mode::Split) {
+        split_txt(args, result.stats, progress);
+        return true;
     }
-    if (!quiet) {
-        std::cout << "独立去重完成: parsed=" << stats.parsed_triples.load()
-                  << " written=" << stats.written.load()
-                  << " dup=" << stats.duplicates.load()
-                  << " elapsed=";
-        if (elapsed >= 60) std::cout << progress_time(static_cast<uint64_t>(elapsed));
-        else std::cout << std::fixed << std::setprecision(3) << elapsed << 's';
-        std::cout << "\noutput=" << path_utf8(output) << "\n";
-    }
-    return 0;
+    if (args.mode == Mode::Dedupe)
+        return DirectoryDeduper(args, progress).run(result.stats, &result.error);
+    return Scanner(args, progress).run(result.stats, &result.error);
 }
 
+static bool execute_task(Args& args, TaskResult& result, TaskProgress::Sink sink = {}) {
+    const auto start = std::chrono::steady_clock::now();
+    TaskProgress progress;
+    bool ok = false;
+    try {
+        if (result.error.empty()) resolve_output(args);
+    } catch (const std::exception& error) {
+        result.error = exception_text(error);
+    }
+    progress.start(args, std::move(sink));
+    progress.phase(result.error.empty() ? "准备任务" : "检查参数");
+    try {
+        if (result.error.empty()) ok = run_operation(args, result, progress);
+    } catch (const std::exception& error) {
+        result.error = exception_text(error);
+    }
+    result.elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (!ok) {
+        result.error = diagnostic_utf8(result.error);
+        if (progress.has_output()) result.error = "结果已写入 " + display_path(args.output) + "，后续步骤失败。 " + result.error;
+    }
+    progress.finish(args, ok, result.error, result.stats, result.elapsed);
+    result.log_path = progress.log_path();
+    result.summary_path = path_utf8(progress.summary_path());
+    return ok;
+}
 
-[[maybe_unused]] static void print_stats(const Args& args, const Stats& stats, double elapsed) {
-    if (args.quiet) return;
-    std::cout << "\n完成 / Done\n";
-    std::cout << "files_scanned=" << stats.files_scanned.load()
-              << " bytes=" << stats.bytes_scanned.load()
-              << " candidate=" << stats.candidate_lines.load()
-              << " parsed=" << stats.parsed_triples.load()
-              << " matched=" << stats.field_hits.load()
-              << " written=" << stats.written.load()
-              << " dup=" << stats.duplicates.load()
-              << " elapsed=" << std::fixed << std::setprecision(3) << elapsed << "s\n";
-    std::cout << "output=" << args.output << "\n";
+static int run_cli_task(Args args, std::string setup_error = {}) {
+    TaskResult result;
+    const bool invalid = !setup_error.empty();
+    result.error = std::move(setup_error);
+    const bool ok = execute_task(args, result);
+    if (!ok) {
+        std::cerr << "错误 / Error: " << result.error << "\n";
+        return invalid ? 2 : 1;
+    }
+    if (args.quiet) return 0;
+    if (args.mode == Mode::Split) {
+        std::cout << "TXT 分割完成，共 " << result.stats.parts << " 份，超长行 " << result.stats.oversized_lines
+                  << " 条，写入 " << result.stats.output_bytes << " 字节";
+    } else {
+        std::cout << (args.mode == Mode::Dedupe ? "独立去重完成" : "检索完成")
+                  << ": written=" << result.stats.written << " parsed=" << result.stats.parsed_triples
+                  << " matched=" << result.stats.field_hits << " dup=" << result.stats.duplicates;
+        if (args.mode == Mode::Dedupe)
+            std::cout << " 跳过 " << result.stats.candidate_lines.load() - result.stats.parsed_triples.load() << " 行";
+    }
+    std::cout << " elapsed=" << elapsed_text(result.elapsed) << "\noutput=" << display_path(args.output) << '\n';
+    if (!result.summary_path.empty()) std::cout << "汇总日志: " << result.summary_path << '\n';
+    return 0;
 }
 
 static void print_help() {
     std::cout << "rgs-native " << APP_VERSION << R"HELP(
 
 用法 / Usage:
-  rgs                 # 先选择 CLI 交互式或浏览器 GUI
+  rgs                 # 选择检索、独立去重、浏览器 GUI 或 TXT 分割
   rgs --menu          # 显示启动菜单
   rgs --version       # 显示构建版本
   rgs --cli           # 直接进入检索交互式
   rgs --dedupe        # 直接进入独立去重交互式
+  rgs split           # 直接进入 TXT 分割向导，等同于 --split
   rgs --gui           # 打开本地浏览器 GUI
   rgs scan -p DATA -k KEY --field B -o result.csv --glob "*.txt"
   rgs dedupe -p DATA -o deduped.txt --format txt --glob "*.txt"
+  rgs split -p deduped.txt --size 500M --output-dir ./parts
+
+TXT 分割 / Split a text file at line boundaries:
+  rgs split -p input.txt --size 1G -o ./parts --prefix data
+  -s, --size SIZE             每份上限，默认 1G。支持 B、K、M、G、T，纯数字按字节
+      --prefix NAME           文件名前缀，默认取源文件主名，如 data.part000001.txt
+  -o, --output DIR            分割输出目录，默认源文件旁的 <主名>_split
+  按原顺序保留完整行，超长单行独占一份。已有同名前缀的分片时会提示更换目录或前缀。
 
 独立目录去重 / Standalone directory de-duplication:
   rgs dedupe                       # 进入去重交互式向导
@@ -1902,10 +1962,11 @@ static void print_help() {
   -p, --path PATH             文件或目录，可重复
   -k, --keyword KEY           关键词，可重复
       --keyword-file FILE     一行一个关键词
-  -o, --output FILE           输出文件，默认 rg_abc_results.csv
+  -o, --output FILE           检索、去重的输出文件，支持按 .csv/.txt/.jsonl 推断格式
+      --output-dir DIR        所有任务通用，自动创建输出目录。检索或去重可另用 -o 指定文件名
       --field ANY|A|B|C       检索字段，默认 B
-      --format csv|txt|jsonl  输出格式，默认 csv
-      --columns abc|full      abc 最快；full 输出 file,line,source_line,matches
+      --format csv|txt|jsonl  检索默认 csv，去重默认 txt，已知扩展名随格式调整
+      --columns abc|full      CSV、JSONL 的 full 另写 file,line,source_line,matches
       --parse urlpath|url|simple  urlpath 默认，simple 最快但 A 不能含 ':'
       --regex                 使用正则；固定字符串最快
       --ignore-case           ASCII 忽略大小写
@@ -1921,7 +1982,7 @@ static void print_help() {
       --merge-fan-in N        dedupe 模式每轮最多合并 chunk 数，默认 256
       --threads N             线程数，scan 默认 CPU 核数，dedupe 默认 1
       --summary FILE          写 summary JSON
-      --quiet                 静默输出（独立去重默认每 5 秒显示阶段进度）
+      --quiet                 隐藏进度和完成提示，仍写详细日志及 rgs-summary.log
       --dedupe-only           独立目录去重模式，不进入 CLI/GUI，不需要关键词
       --self-test             运行内置测试
 
@@ -1931,122 +1992,86 @@ static void print_help() {
 )HELP";
 }
 
-static bool arg_has_value(int i, int argc) { return i + 1 < argc; }
+template<typename T>
+static T parse_number(std::string_view text, std::string_view name) {
+    T value{};
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end)
+        throw std::invalid_argument(std::string(name) + " 需要非负整数: " + std::string(text));
+    return value;
+}
 
-static bool parse_scan_args(int argc, char** argv, int start, Args& args, std::string* err) {
-    args.scan = true;
+static void parse_args(int argc, char** argv, Args& args) {
+    const std::string first = argc > 1 ? argv[1] : "--menu";
+    int start = 2;
+    if (first == "--help" || first == "-h" || first == "help") args.mode = Mode::Help;
+    else if (first == "--version") args.mode = Mode::Version;
+    else if (first == "--self-test") args.mode = Mode::SelfTest;
+    else if (first == "--menu" || first == "menu") args.mode = Mode::Menu;
+    else if (first == "--gui" || first == "gui") args.mode = Mode::Gui;
+    else if (first == "--cli" || first == "interactive" || first == "cli") args.interactive = true;
+    else if (first == "split" || first == "--split") {
+        args.mode = Mode::Split;
+        args.interactive = argc == 2;
+    } else if (first == "dedupe" || first == "dedup" || first == "unique" || first == "--dedupe" ||
+               first == "--dedupe-only" || first == "--dedupe-cli" || first == "dedupe-cli") {
+        args.mode = Mode::Dedupe;
+        args.interactive = argc == 2;
+    } else if (first != "scan") {
+        start = 1; // Legacy scan syntax without a subcommand.
+    }
+    if (args.interactive || (args.mode != Mode::Scan && args.mode != Mode::Dedupe && args.mode != Mode::Split)) return;
+
+    const bool scan = args.mode == Mode::Scan, split = args.mode == Mode::Split;
     for (int i = start; i < argc; ++i) {
-        std::string a = argv[i];
-        auto need = [&](const char* name) -> std::string {
-            if (!arg_has_value(i, argc)) { if (err) *err = std::string("Missing value for ") + name; return {}; }
+        const std::string a = argv[i];
+        auto need = [&]() -> std::string {
+            if (i + 1 >= argc || !*argv[i + 1]) throw std::invalid_argument("Missing value for " + a);
             return argv[++i];
         };
-        if (a == "-p" || a == "--path") args.paths.push_back(need(a.c_str()));
-        else if (a == "-k" || a == "--keyword" || a == "--keywords") args.keywords.push_back(need(a.c_str()));
-        else if (a == "--keyword-file") args.keyword_files.push_back(need(a.c_str()));
-        else if (a == "-o" || a == "--output") args.output = need(a.c_str());
-        else if (a == "--field") args.field = need(a.c_str());
-        else if (a == "--format") args.format = need(a.c_str());
-        else if (a == "--columns" || a == "--abc-columns") args.columns = need(a.c_str());
-        else if (a == "--parse" || a == "--abc-parse") args.parse_mode = need(a.c_str());
+        if (a == "-h" || a == "--help") { args.mode = Mode::Help; return; }
+        if (a == "-p" || a == "--path") args.paths.push_back(native_path(need()));
+        else if (a == "-o" || a == "--output") args.output = native_path(need());
+        else if (a == "--output-dir") args.output_dir = native_path(need());
+        else if (a == "--quiet") args.quiet = true;
+        else if (a == "--summary") { args.summary = native_path(need()); args.no_summary = false; }
+        else if (a == "--no-summary") { args.summary.clear(); args.no_summary = true; }
+        else if (split && (a == "--size" || a == "-s" || a == "--part-size")) args.split_size = need();
+        else if (split && a == "--prefix") args.split_prefix = native_path(need());
+        else if (split && !a.starts_with("-")) args.paths.push_back(native_path(a));
+        else if (split) throw std::invalid_argument("Unknown split option: " + a);
+        else if (a == "--format") args.format = need();
+        else if (a == "--columns" || a == "--abc-columns") args.columns = need();
+        else if (a == "--parse" || a == "--abc-parse") args.parse_mode = need();
+        else if (a == "--glob") args.include_globs.push_back(need());
+        else if (a == "--exclude") args.exclude_globs.push_back(need());
+        else if (a == "--max-filesize") args.max_filesize = parse_size(need());
+        else if (a == "--limit") args.limit = parse_number<size_t>(need(), a);
+        else if (a == "--threads") args.threads = parse_number<unsigned>(need(), a);
+        else if (!scan && (a == "--memory" || a == "--dedupe-memory" || a == "--chunk-size"))
+            args.dedupe_chunk_bytes = parse_size(need(), 1U << 20);
+        else if (!scan && a == "--resume") args.resume = true;
+        else if (!scan && a == "--temp-dir") args.temp_dir = native_path(need());
+        else if (!scan && a == "--merge-fan-in") args.merge_fan_in = parse_number<size_t>(need(), a);
+        else if (!scan) throw std::invalid_argument("Unknown dedupe option: " + a);
+        else if (a == "-k" || a == "--keyword" || a == "--keywords") args.keywords.push_back(need());
+        else if (a == "--keyword-file") args.keyword_files.push_back(native_path(need()));
+        else if (a == "--field") args.field = need();
         else if (a == "--regex") args.regex = true;
         else if (a == "--ignore-case" || a == "-i") args.ignore_case = true;
         else if (a == "--case-sensitive") args.ignore_case = false;
         else if (a == "--dedupe") args.dedupe = true;
         else if (a == "--no-dedupe" || a == "--dedupe-none") args.dedupe = false;
         else if (a == "--keep-matches" || a == "--abc-keep-matches") args.keep_matches = true;
-        else if (a == "--quiet") args.quiet = true;
         else if (a == "--debug") args.debug = true;
-        else if (a == "--glob") args.include_globs.push_back(need(a.c_str()));
-        else if (a == "--exclude") args.exclude_globs.push_back(need(a.c_str()));
-        else if (a == "--max-filesize") args.max_filesize = parse_size(need(a.c_str()));
-        else if (a == "--limit") args.limit = static_cast<size_t>(std::stoull(need(a.c_str())));
-        else if (a == "--progress-every") args.progress_every = static_cast<size_t>(std::stoull(need(a.c_str())));
-        else if (a == "--threads") args.threads = static_cast<unsigned>(std::stoul(need(a.c_str())));
-        else if (a == "--summary") { args.summary = need(a.c_str()); args.no_summary = false; }
-        else if (a == "--no-summary") { args.summary.clear(); args.no_summary = true; }
-        else if (a == "--help" || a == "-h") { args.help = true; return true; }
-        else { if (err) *err = "Unknown option: " + a; return false; }
+        else if (a == "--progress-every") args.progress_every = parse_number<size_t>(need(), a);
+        else throw std::invalid_argument("Unknown option: " + a);
     }
-    for (const auto& f : args.keyword_files) {
-        auto ks = load_keywords_from_file(f);
-        args.keywords.insert(args.keywords.end(), ks.begin(), ks.end());
+    for (const auto& file : args.keyword_files) {
+        auto keywords = load_keywords_from_file(file);
+        args.keywords.insert(args.keywords.end(), keywords.begin(), keywords.end());
     }
-    return true;
-}
-
-static bool parse_dedupe_args(int argc, char** argv, int start, Args& args, std::string* err) {
-    args.dedupe_only = true;
-    args.scan = false;
-    args.keywords.clear();
-    args.keyword_files.clear();
-    args.output = "rg_abc_deduped.txt";
-    args.format = "txt";
-    args.columns = "abc";
-    args.parse_mode = "urlpath";
-    args.no_summary = true;
-    for (int i = start; i < argc; ++i) {
-        std::string a = argv[i];
-        auto need = [&](const char* name) -> std::string {
-            if (!arg_has_value(i, argc)) { if (err) *err = std::string("Missing value for ") + name; return {}; }
-            return argv[++i];
-        };
-        if (a == "-p" || a == "--path") args.paths.push_back(need(a.c_str()));
-        else if (a == "-o" || a == "--output") args.output = need(a.c_str());
-        else if (a == "--format") args.format = need(a.c_str());
-        else if (a == "--columns" || a == "--abc-columns") args.columns = need(a.c_str());
-        else if (a == "--parse" || a == "--abc-parse") args.parse_mode = need(a.c_str());
-        else if (a == "--glob") args.include_globs.push_back(need(a.c_str()));
-        else if (a == "--exclude") args.exclude_globs.push_back(need(a.c_str()));
-        else if (a == "--max-filesize") args.max_filesize = parse_size(need(a.c_str()));
-        else if (a == "--memory" || a == "--dedupe-memory" || a == "--chunk-size") args.dedupe_chunk_bytes = parse_memory_size_or_mb(need(a.c_str()));
-        else if (a == "--resume") args.resume = true;
-        else if (a == "--temp-dir") args.temp_dir = need(a.c_str());
-        else if (a == "--merge-fan-in") args.merge_fan_in = static_cast<size_t>(std::stoull(need(a.c_str())));
-        else if (a == "--limit") args.limit = static_cast<size_t>(std::stoull(need(a.c_str())));
-        else if (a == "--threads") args.threads = static_cast<unsigned>(std::stoul(need(a.c_str())));
-        else if (a == "--summary") { args.summary = need(a.c_str()); args.no_summary = false; }
-        else if (a == "--no-summary") { args.summary.clear(); args.no_summary = true; }
-        else if (a == "--quiet") args.quiet = true;
-        else if (a == "--help" || a == "-h") { args.help = true; return true; }
-        else { if (err) *err = "Unknown dedupe option: " + a; return false; }
-    }
-    return true;
-}
-
-static Args parse_args(int argc, char** argv, std::string* err) {
-    Args args;
-    if (argc <= 1) return args;
-    std::string first = argv[1];
-    if (first == "--help" || first == "-h" || first == "help") { args.help = true; return args; }
-    if (first == "--version") { args.version = true; return args; }
-    if (first == "--self-test") { args.self_test = true; return args; }
-    if (first == "--menu" || first == "menu") { return args; }
-    if (first == "--cli" || first == "interactive" || first == "cli") { args.interactive = true; return args; }
-    if (first == "--gui" || first == "gui") { args.gui = true; return args; }
-    if (first == "--dedupe" || first == "--dedupe-cli" || first == "dedupe-cli") {
-        args.dedupe_interactive = true;
-        return args;
-    }
-    if (first == "dedupe" || first == "dedup" || first == "unique") {
-        // `rgs dedupe` opens the standalone de-dupe wizard.
-        // `rgs dedupe -p ...` stays script-friendly and runs non-interactively.
-        if (argc <= 2) { args.dedupe_interactive = true; return args; }
-        parse_dedupe_args(argc, argv, 2, args, err);
-        return args;
-    }
-    if (first == "--dedupe-only") {
-        if (argc <= 2) { args.dedupe_interactive = true; return args; }
-        parse_dedupe_args(argc, argv, 2, args, err);
-        return args;
-    }
-    if (first == "scan") {
-        parse_scan_args(argc, argv, 2, args, err);
-        return args;
-    }
-    // Compatibility: allow rgs -p ... -k ... without the scan subcommand.
-    parse_scan_args(argc, argv, 1, args, err);
-    return args;
 }
 
 static std::string prompt_line(const std::string& label, const std::string& def = "") {
@@ -2081,154 +2106,98 @@ static std::vector<std::string> prompt_multiline_keywords() {
     return ks;
 }
 
-static int run_scan(Args args) {
-    const bool quiet = args.quiet;
-    const std::string output = args.output;
-    Stats stats;
-    std::string err;
-    Scanner scanner(std::move(args));
-    bool ok = scanner.run(stats, &err);
-    double elapsed = scanner.elapsed_seconds();
-    if (!ok) {
-        std::cerr << "错误 / Error: " << err << "\n";
-        return 1;
-    }
-    if (!quiet) {
-        std::cout << "完成: written=" << stats.written.load()
-                  << " matched=" << stats.field_hits.load()
-                  << " dup=" << stats.duplicates.load()
-                  << " elapsed=" << std::fixed << std::setprecision(3) << elapsed << "s\n"
-                  << "output=" << output << "\n";
-    }
-    return 0;
-}
-
-static int run_interactive_cli() {
-    std::cout << "\n=== rgs-native CLI 交互式极速检索 ===\n" << std::flush;
-    Args args;
-    std::string path_line = prompt_line("检索路径，多个路径用 ; 分隔");
-    args.paths = split_list(path_line, ';');
-    std::string kw_mode = lower_ascii(prompt_line("关键词输入方式：1=单个/逗号分隔，2=多行", "1"));
-    if (kw_mode == "2") args.keywords = prompt_multiline_keywords();
-    else {
-        std::string kws = prompt_line("关键词，多个关键词用逗号分隔");
-        args.keywords = split_list(kws, ',');
-    }
-    args.field = prompt_line("检索字段 ANY/A/B/C", "B");
-    args.output = prompt_line("输出文件", "rg_abc_results.csv");
-    args.format = prompt_line("输出格式 csv/txt/jsonl", "csv");
-    args.columns = prompt_line("输出列 abc/full，abc 最快", "abc");
-    args.parse_mode = prompt_line("解析模式 urlpath/url/simple", "urlpath");
-    std::string glob = prompt_line("include glob，空=全部，推荐 *.txt", "*.txt");
-    if (!glob.empty()) args.include_globs.push_back(glob);
-    args.ignore_case = prompt_bool("忽略大小写会略慢，是否启用", false);
-    args.regex = prompt_bool("是否使用正则，固定字符串最快", false);
-    args.dedupe = prompt_bool("是否按 A/B/C 去重", true);
-    std::string threads = prompt_line("线程数，0=CPU 核数", "0");
-    try { args.threads = static_cast<unsigned>(std::stoul(threads)); } catch (...) { args.threads = 0; }
-    std::string limit = prompt_line("最多写出条数，0=不限", "0");
-    try { args.limit = static_cast<size_t>(std::stoull(limit)); } catch (...) { args.limit = 0; }
-    args.no_summary = true;
-    return run_scan(args);
-}
-
-static std::string wizard_path(std::string_view text) {
-    if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
-        text.remove_prefix(1);
-        text.remove_suffix(1);
-    }
-#ifdef _WIN32
-    // The console uses UTF-8. Args carries the narrow encoding expected by this STL's filesystem.
-    fs::path path(std::u8string(text.begin(), text.end()));
-    const auto native = path.string();
-    if (fs::path(native) != path) throw std::runtime_error("当前 Windows 代码页不能完整表示此路径。");
-    return native;
-#else
-    return std::string(text);
-#endif
-}
-
-static int prompt_and_run_dedupe() {
-    std::cout << "\n=== rgs-native 独立交互式去重 ===\n" << std::flush;
-    std::cout << "说明：该模式不需要关键词，不走检索 CLI，也不走 GUI。\n"
-              << "会读取目录下所有匹配文件，分块排序落盘，再外部归并，按 A -> B -> C 去重。\n" << std::flush;
-
-    Args args;
-    args.dedupe_only = true;
-    args.dedupe_interactive = true;
-    args.scan = false;
-    args.keywords.clear();
-    args.keyword_files.clear();
-    args.output = "rg_abc_deduped.txt";
-    args.format = "txt";
-    args.columns = "abc";
-    args.parse_mode = "urlpath";
-    args.no_summary = true;
-
-    std::string path_line = prompt_line("去重路径，多个文件或目录用 ; 分隔");
-    args.paths = split_list(path_line, ';');
-    for (auto& path : args.paths) path = wizard_path(path);
-
-    auto destination = wizard_path(prompt_line("输出文件或目录（可输入或拖入已有目录，新目录末尾加 /，自定义文件名可填完整路径）", args.output));
-    args.format = lower_ascii(prompt_line("输出格式 csv/txt/jsonl", args.format));
-    fs::path output(destination.empty() ? args.output : destination);
+static void prompt_result_file(Args& args) {
+    const auto fallback = default_output(args.mode);
+    const auto destination = wizard_path(prompt_line("输出目录，可自动创建，留空用当前目录，也可填写完整文件路径"));
     std::error_code ec;
-    if (!output.has_filename() || fs::is_directory(output, ec)) {
-        fs::path filename(args.output);
-        if (args.format == "csv" || args.format == "jsonl") filename.replace_extension(args.format);
-        output /= filename;
+    if (fs::is_regular_file(destination, ec) ||
+        (!output_format(destination).empty() && !fs::is_directory(destination, ec))) {
+        args.output = destination;
+        auto format = output_format(destination);
+        if (format.empty()) format = output_format(fallback);
+        args.format = lower_ascii(prompt_line("输出格式 csv/txt/jsonl，扩展名随格式调整", format));
+    } else {
+        args.output_dir = destination;
+        auto name = wizard_path(prompt_line("输出文件名，或只填格式 csv/txt/jsonl 使用默认文件名", fallback));
+        auto fmt = lower_ascii(name);
+        if (fmt == "csv" || fmt == "txt" || fmt == "jsonl") args.format = fmt;
+        else args.output = name;
     }
-    args.output = output.string();
-    const auto absolute = fs::absolute(output, ec);
-    std::cout << "输出文件: " << path_utf8(ec ? output : absolute.lexically_normal()) << '\n';
-    args.columns = lower_ascii(prompt_line("输出列 abc/full，abc 最快", args.columns));
-    args.parse_mode = lower_ascii(prompt_line("解析模式 urlpath/url/simple", args.parse_mode));
-
-    std::string glob_line = prompt_line("include glob，多个用 ; 分隔，空=全部", "*.txt");
-    if (!glob_line.empty()) args.include_globs = split_list(glob_line, ';');
-
-    std::string exclude_line = prompt_line("exclude glob/目录片段，多个用 ; 分隔，空=不排除", "");
-    if (!exclude_line.empty()) args.exclude_globs = split_list(exclude_line, ';');
-
-    std::string max_size = prompt_line("跳过大文件 max-filesize，例如 200M/1G，空=不限", "");
-    if (!max_size.empty()) args.max_filesize = parse_size(max_size);
-
-    std::string memory_cap = prompt_line("去重排序总预算，线程共享，超过就落盘，例如 256M/512M/1G", "512M");
-    if (!memory_cap.empty()) args.dedupe_chunk_bytes = parse_memory_size_or_mb(memory_cap);
-
-    args.resume = prompt_bool("保存去重断点，中断后使用相同设置继续", true);
-    args.temp_dir = wizard_path(prompt_line("临时目录，空=输出目录或系统临时目录", ""));
-
-    std::string fanin = prompt_line("每轮最多合并 chunk 数 merge-fan-in", "256");
-    try { args.merge_fan_in = static_cast<size_t>(std::stoull(fanin)); } catch (...) { args.merge_fan_in = 256; }
-
-    std::string threads = prompt_line("线程数，0=单线程", "0");
-    try { args.threads = static_cast<unsigned>(std::stoul(threads)); } catch (...) { args.threads = 0; }
-
-    std::string limit = prompt_line("最多写出条数，0=不限；注意仍会先读取并完成去重", "0");
-    try { args.limit = static_cast<size_t>(std::stoull(limit)); } catch (...) { args.limit = 0; }
-
-    if (prompt_bool("是否写 summary JSON", false)) {
-        args.no_summary = false;
-        args.summary = wizard_path(prompt_line("summary 输出文件", path_utf8(output) + ".summary.json"));
-    }
-
-    args.quiet = prompt_bool("是否静默输出", false);
-
-    std::cout << "\n开始独立去重...\n" << std::flush;
-    return run_dedupe_only(args);
+    args.columns = lower_ascii(prompt_line("输出列 abc/full，完整列请用 CSV 或 JSONL", "abc"));
+    args.parse_mode = lower_ascii(prompt_line("解析模式 urlpath/url/simple", "urlpath"));
 }
 
-static int run_interactive_dedupe() {
-    int status = 1;
-    try {
-        status = prompt_and_run_dedupe();
-    } catch (const std::exception& e) {
-        std::cerr << "错误 / Error: " << e.what() << '\n';
+static void prompt_scan(Args& args) {
+    std::cout << "\n=== rgs-native 交互式检索 ===\n";
+    args.paths = split_list(prompt_line("检索路径，多个文件或目录用 ; 分隔"), ';');
+    for (auto& path : args.paths) path = wizard_path(path);
+    const auto mode = prompt_line("关键词输入方式，1=单个或逗号分隔，2=多行", "1");
+    if (mode == "2") args.keywords = prompt_multiline_keywords();
+    else args.keywords = split_list(prompt_line("关键词，多个用逗号分隔"), ',');
+    args.field = prompt_line("检索字段 ANY/A/B/C", "B");
+    prompt_result_file(args);
+    args.include_globs = split_list(prompt_line("包含文件，多个用 ; 分隔，* 表示全部", "*.txt"), ';');
+    args.ignore_case = prompt_bool("忽略大小写", false);
+    args.regex = prompt_bool("使用正则表达式", false);
+    args.dedupe = prompt_bool("按 A/B/C 去重", true);
+    args.threads = parse_number<unsigned>(prompt_line("线程数，0=CPU 核数", "0"), "线程数");
+    args.limit = parse_number<size_t>(prompt_line("最多写出条数，0=不限", "0"), "写出条数");
+}
+
+static void prompt_dedupe(Args& args) {
+    std::cout << "\n=== rgs-native 独立去重 ===\n"
+              << "按 A、B、C 排序并去重。续跑时请沿用原输入、输出路径及分块设置。\n";
+    args.paths = split_list(prompt_line("去重路径，多个文件或目录用 ; 分隔"), ';');
+    for (auto& path : args.paths) path = wizard_path(path);
+    prompt_result_file(args);
+    args.include_globs = split_list(prompt_line("包含文件，多个用 ; 分隔，* 表示全部", "*.txt"), ';');
+    args.exclude_globs = split_list(prompt_line("排除文件或目录，多个用 ; 分隔，空=不排除"), ';');
+    const auto max_size = prompt_line("跳过超过此大小的文件，例如 1G，空=不限");
+    if (!max_size.empty()) args.max_filesize = parse_size(max_size);
+    args.dedupe_chunk_bytes = parse_size(prompt_line("排序内存总预算，线程共享，例如 512M 或 1G", "512M"), 1U << 20);
+    args.resume = prompt_bool("保存断点，中断后使用相同设置继续", true);
+    args.temp_dir = wizard_path(prompt_line("临时目录，空=输出目录或系统临时目录"));
+    args.merge_fan_in = parse_number<size_t>(prompt_line("每轮最多合并分块数", "256"), "合并分块数");
+    args.threads = parse_number<unsigned>(prompt_line("线程数，0=单线程", "0"), "线程数");
+    args.limit = parse_number<size_t>(prompt_line("最多写出条数，0=不限，仍会读取并完成去重", "0"), "写出条数");
+    if (prompt_bool("另外写出 JSON 摘要", false)) {
+        auto resolved = args;
+        resolve_output(resolved);
+        args.no_summary = false;
+        args.summary = wizard_path(prompt_line("摘要文件", path_utf8(resolved.output) + ".summary.json"));
     }
+    args.quiet = prompt_bool("是否静默输出", false);
+}
+
+static void prompt_split(Args& args) {
+    std::cout << "\n=== rgs-native TXT 按行分割 ===\n"
+              << "按原顺序保留每一行和换行符。超过大小上限的单行会独占一份。\n";
+    const auto input = wizard_path(prompt_line("输入 TXT 文件，可拖入文件"));
+    if (input.empty()) throw std::invalid_argument("请选择一个输入文件。");
+    args.paths = {input};
+    args.split_size = prompt_line("每份大小，例如 500M、1.5G，纯数字按字节", "1G");
+    const fs::path source(input);
+    const auto folder = source.parent_path() / (source.stem().string() + "_split");
+    args.output_dir = wizard_path(prompt_line("输出目录，可自动创建", path_utf8(folder)));
+    args.split_prefix = wizard_path(prompt_line("分片文件名前缀，留空使用 " + path_utf8(source.stem()) + "，自动添加 .part000001.txt"));
+}
+
+static int run_interactive(Mode mode) {
+    Args args;
+    args.mode = mode;
+    args.interactive = true;
+    std::string setup_error;
+    try {
+        if (mode == Mode::Split) prompt_split(args);
+        else if (mode == Mode::Dedupe) prompt_dedupe(args);
+        else prompt_scan(args);
+    } catch (const std::exception& error) {
+        setup_error = exception_text(error);
+    }
+    const int status = run_cli_task(std::move(args), std::move(setup_error));
 #ifdef _WIN32
-    DWORD mode;
-    if (status != 0 && GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode)) {
+    DWORD console_mode;
+    if (status != 0 && GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &console_mode)) {
         std::cerr << "按 Enter 键退出。" << std::flush;
         std::string line;
         std::getline(std::cin, line);
@@ -2288,24 +2257,7 @@ static std::string html_escape(std::string_view v) {
     return out;
 }
 
-static std::string gui_home_html() {
-    return R"HTML(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<title>rgs-native GUI</title><style>
-body{font-family:system-ui,-apple-system,Segoe UI,Arial,sans-serif;margin:28px;max-width:980px}label{display:block;margin:12px 0 4px}input,select,textarea{width:100%;padding:8px;font-size:14px;box-sizing:border-box}button{margin-top:16px;padding:10px 18px;font-size:15px}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}.hint{color:#666}.warn{background:#fff8db;padding:10px;border:1px solid #e6d27a}</style></head><body>
-<h1>rgs-native A/B/C 极速检索</h1><p class="warn">仅用于本机授权文件的数据审计。大数据量最快建议使用 CLI。</p>
-<form method="post" action="/run">
-<label>检索路径；多个路径用 ; 分隔</label><input name="paths" placeholder="D:\\logs;E:\\data 或 /data/logs">
-<label>关键词；多个关键词用逗号分隔</label><input name="keywords" placeholder="alice,example.com">
-<div class="row"><div><label>字段</label><select name="field"><option>B</option><option>A</option><option>C</option><option>ANY</option></select></div><div><label>输出文件</label><input name="output" value="rg_abc_results.csv"></div></div>
-<div class="row"><div><label>输出格式</label><select name="format"><option>csv</option><option>txt</option><option>jsonl</option></select></div><div><label>输出列</label><select name="columns"><option>abc</option><option>full</option></select></div></div>
-<div class="row"><div><label>解析模式</label><select name="parse"><option>urlpath</option><option>url</option><option>simple</option></select></div><div><label>include glob</label><input name="glob" value="*.txt"></div></div>
-<div class="row"><div><label>线程数 0=CPU</label><input name="threads" value="0"></div><div><label>最多写出 0=不限</label><input name="limit" value="0"></div></div>
-<label><input type="checkbox" name="ignore_case" style="width:auto"> 忽略大小写</label>
-<label><input type="checkbox" name="regex" style="width:auto"> 正则模式</label>
-<label><input type="checkbox" name="no_dedupe" style="width:auto"> 不去重</label>
-<button type="submit">开始检索</button>
-</form><p class="hint">浏览器 GUI 调用同一个 C++ 本地引擎：内存映射、并行扫描、边解析边检索。</p></body></html>)HTML";
-}
+#include "gui_page.h"
 
 #ifdef _WIN32
 using socket_t = SOCKET;
@@ -2351,33 +2303,114 @@ static void open_browser(int port) {
     (void)browser_rc;
 }
 
-static Args args_from_form(const std::unordered_map<std::string, std::string>& f) {
-    Args a;
+static void args_from_form(const std::unordered_map<std::string, std::string>& f, Args& a) {
     auto get = [&](const std::string& k, const std::string& d = "") -> std::string {
         auto it = f.find(k);
         if (it == f.end() || trim_copy(it->second).empty()) return d;
         return trim_copy(it->second);
     };
+    const auto mode = get("task", "scan");
+    if (mode == "split") a.mode = Mode::Split;
+    else if (mode == "dedupe") a.mode = Mode::Dedupe;
+    else if (mode != "scan") throw std::invalid_argument("请选择检索、独立去重或 TXT 分割。");
+    a.quiet = true;
+    a.output_dir = wizard_path(get("output_dir"));
+    a.output = wizard_path(get("output"));
+    if (a.mode == Mode::Split) {
+        a.paths = {wizard_path(get("paths"))};
+        a.split_prefix = wizard_path(get("prefix"));
+        a.split_size = get("size", "1G");
+        return;
+    }
     a.paths = split_list(get("paths"), ';');
+    for (auto& path : a.paths) path = wizard_path(path);
     a.keywords = split_list(get("keywords"), ',');
     a.field = get("field", "B");
-    a.output = get("output", "rg_abc_results.csv");
-    a.format = get("format", "csv");
+    a.format = get("format");
     a.columns = get("columns", "abc");
     a.parse_mode = get("parse", "urlpath");
-    std::string glob = get("glob", "*.txt");
-    if (!glob.empty()) a.include_globs.push_back(glob);
+    a.include_globs = split_list(get("glob", "*.txt"), ';');
     a.ignore_case = f.count("ignore_case") > 0;
     a.regex = f.count("regex") > 0;
     a.dedupe = f.count("no_dedupe") == 0;
-    try { a.threads = static_cast<unsigned>(std::stoul(get("threads", "0"))); } catch (...) { a.threads = 0; }
-    try { a.limit = static_cast<size_t>(std::stoull(get("limit", "0"))); } catch (...) { a.limit = 0; }
-    a.quiet = true;
-    a.no_summary = true;
-    return a;
+    a.threads = parse_number<unsigned>(get("threads", "0"), "线程数");
+    a.limit = parse_number<size_t>(get("limit", "0"), "输出条数");
+    if (a.mode == Mode::Dedupe) {
+        a.resume = f.count("resume") > 0;
+        a.temp_dir = wizard_path(get("temp_dir"));
+        a.dedupe_chunk_bytes = parse_size(get("memory", "512M"), 1U << 20);
+    }
 }
 
-static void handle_client(socket_t client) {
+static bool send_gui_event(socket_t client, const std::string& json) {
+    std::ostringstream chunk;
+    chunk << std::hex << json.size() + 1 << "\r\n" << json << "\n\r\n";
+    return send_all(client, chunk.str());
+}
+
+static void run_gui_task(socket_t client, const std::unordered_map<std::string, std::string>& form) {
+    const bool live = form.contains("live");
+    TaskProgress::Sink sink;
+    if (live) {
+        // Closing the page or suspending the browser must not stop a long-running job.
+#ifdef _WIN32
+        DWORD timeout = 1000;
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+#else
+        timeval timeout{1, 0};
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+#endif
+        send_all(client, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\n"
+                         "Transfer-Encoding: chunked\r\nCache-Control: no-store\r\n"
+                         "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
+        sink = [client](const std::string& line, uint64_t done, uint64_t total) {
+            return send_gui_event(client, "{\"progress\":\"" + json_escape(line) + "\",\"done\":" +
+                                  std::to_string(done) + ",\"total\":" + std::to_string(total) + "}");
+        };
+    }
+    bool ok = false;
+    std::ostringstream message;
+    try {
+        Args args;
+        TaskResult result;
+        try {
+            args_from_form(form, args);
+        } catch (const std::exception& error) {
+            result.error = exception_text(error);
+        }
+        ok = execute_task(args, result, std::move(sink));
+        const auto& stats = result.stats;
+        if (!ok) {
+            message << result.error;
+        } else {
+            message << "输出位置  " << display_path(args.output) << "\n";
+            if (args.mode == Mode::Split)
+                message << "分片数量  " << stats.parts << "    超长行  " << stats.oversized_lines << "\n";
+            else
+                message << "扫描文件  " << stats.files_scanned << "    写出  " << stats.written
+                        << " 行    去除重复  " << stats.duplicates << " 行\n";
+            if (args.mode == Mode::Dedupe)
+                message << "读取行数  " << stats.candidate_lines << "    跳过空行或无效行  "
+                        << stats.candidate_lines.load() - stats.parsed_triples.load() << "\n";
+            message << "写入字节  " << stats.output_bytes << "    耗时  " << elapsed_text(result.elapsed);
+        }
+        message << "\n任务日志  " << (result.log_path.empty() ? "写入失败" : result.log_path)
+                << "\n汇总日志  " << (result.summary_path.empty() ? "写入失败" : result.summary_path);
+    } catch (const std::exception& error) {
+        ok = false;
+        message << exception_text(error);
+    }
+    if (live) {
+        send_gui_event(client, std::string("{\"ok\":") + (ok ? "true" : "false") +
+                               ",\"message\":\"" + json_escape(message.str()) + "\"}");
+        send_all(client, "0\r\n\r\n");
+    } else {
+        http_response(client, std::string("<meta charset='utf-8'><h1>") + (ok ? "完成" : "失败") +
+                              "</h1><pre>" + html_escape(message.str()) + "</pre><a href='/'>返回</a>");
+    }
+}
+
+static void process_request(socket_t client) {
     std::string req;
     char buf[8192];
     while (req.find("\r\n\r\n") == std::string::npos && req.size() < 1024 * 1024) {
@@ -2386,11 +2419,11 @@ static void handle_client(socket_t client) {
 #else
         ssize_t n = recv(client, buf, sizeof(buf), 0);
 #endif
-        if (n <= 0) { close_socket(client); return; }
+        if (n <= 0) return;
         req.append(buf, buf + n);
     }
     size_t header_end = req.find("\r\n\r\n");
-    if (header_end == std::string::npos) { close_socket(client); return; }
+    if (header_end == std::string::npos) return;
     std::string header = req.substr(0, header_end);
     std::string first_line = header.substr(0, header.find("\r\n"));
     size_t content_length = 0;
@@ -2400,7 +2433,8 @@ static void handle_client(socket_t client) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         std::string low = lower_ascii(line);
         if (starts_with(low, "content-length:")) {
-            content_length = static_cast<size_t>(std::stoull(trim_copy(line.substr(15))));
+            content_length = parse_number<size_t>(trim_view(line.substr(15)), "Content-Length");
+            if (content_length > (1U << 20)) throw std::invalid_argument("表单过大。");
         }
     }
     std::string body = req.substr(header_end + 4);
@@ -2413,37 +2447,22 @@ static void handle_client(socket_t client) {
         if (n <= 0) break;
         body.append(buf, buf + n);
     }
+    if (body.size() < content_length) return;
     if (starts_with(first_line, "GET / ") || starts_with(first_line, "GET /HTTP")) {
         http_response(client, gui_home_html());
     } else if (starts_with(first_line, "POST /run ")) {
-        auto form = parse_form(body);
-        Args args = args_from_form(form);
-        Stats stats;
-        std::string err;
-        Scanner scanner(args);
-        auto ok = scanner.run(stats, &err);
-        double elapsed = scanner.elapsed_seconds();
-        std::ostringstream html;
-        html << "<!doctype html><html><head><meta charset='utf-8'><title>rgs result</title>"
-             << "<style>body{font-family:system-ui;margin:28px}pre{background:#f5f5f5;padding:12px}</style></head><body>";
-        if (!ok) {
-            html << "<h1>失败</h1><pre>" << html_escape(err) << "</pre><p><a href='/'>返回</a></p>";
-        } else {
-            html << "<h1>完成</h1><pre>"
-                 << "output=" << html_escape(args.output) << "\n"
-                 << "files_scanned=" << stats.files_scanned.load() << "\n"
-                 << "candidate=" << stats.candidate_lines.load() << "\n"
-                 << "parsed=" << stats.parsed_triples.load() << "\n"
-                 << "matched=" << stats.field_hits.load() << "\n"
-                 << "written=" << stats.written.load() << "\n"
-                 << "duplicates=" << stats.duplicates.load() << "\n"
-                 << "elapsed=" << std::fixed << std::setprecision(3) << elapsed << "s\n"
-                 << "</pre><p><a href='/'>继续检索</a></p>";
-        }
-        html << "</body></html>";
-        http_response(client, html.str());
+        run_gui_task(client, parse_form(body));
     } else {
         http_response(client, "Not found", "text/plain; charset=utf-8");
+    }
+}
+
+static void handle_client(socket_t client) {
+    try {
+        process_request(client);
+    } catch (const std::exception& error) {
+        http_response(client, "<meta charset='utf-8'><h1>失败</h1><pre>" + html_escape(exception_text(error)) +
+                              "</pre><a href='/'>返回</a>");
     }
     close_socket(client);
 }
@@ -2470,7 +2489,7 @@ static int run_gui_server() {
     int port = 17627;
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     for (; port < 17700; ++port) {
         addr.sin_port = htons(static_cast<uint16_t>(port));
         if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) break;
@@ -2501,16 +2520,18 @@ static int run_start_menu() {
                   << "1) CLI 交互式极速检索\n"
                   << "2) 独立交互式去重\n"
                   << "3) GUI 浏览器界面\n"
+                  << "4) TXT 按行分割\n"
                   << "q) 退出\n"
                   << "请选择 [1]: " << std::flush;
         std::string s;
         if (!std::getline(std::cin, s)) return 0;
         s = trim_copy(lower_ascii(s));
-        if (s.empty() || s == "1" || s == "cli" || s == "c") return run_interactive_cli();
-        if (s == "2" || s == "dedupe" || s == "dedup" || s == "unique" || s == "d") return run_interactive_dedupe();
+        if (s.empty() || s == "1" || s == "cli" || s == "c") return run_interactive(Mode::Scan);
+        if (s == "2" || s == "dedupe" || s == "dedup" || s == "unique" || s == "d") return run_interactive(Mode::Dedupe);
         if (s == "3" || s == "gui" || s == "g") return run_gui_server();
+        if (s == "4" || s == "split" || s == "s") return run_interactive(Mode::Split);
         if (s == "q" || s == "quit" || s == "exit") return 0;
-        std::cout << "无效输入，请输入 1、2、3 或 q。\n" << std::flush;
+        std::cout << "无效输入，请输入 1、2、3、4 或 q。\n" << std::flush;
     }
 }
 
@@ -2562,7 +2583,8 @@ static int self_test() {
     a.no_summary = true;
     Stats st;
     std::string err;
-    Scanner sc(a);
+    TaskProgress progress;
+    Scanner sc(a, progress);
     if (!sc.run(st, &err) || st.written.load() != 1 || st.duplicates.load() != 1) {
         std::cerr << "scan failed: " << err << " written=" << st.written.load() << " dup=" << st.duplicates.load() << "\n";
         return 1;
@@ -2594,7 +2616,7 @@ static int self_test() {
     b.quiet = true;
     b.no_summary = true;
     Stats st2;
-    Scanner sc2(b);
+    Scanner sc2(b, progress);
     if (!sc2.run(st2, &err) || st2.written.load() != 2 || st2.duplicates.load() != 1) {
         std::cerr << "strict dedupe failed: " << err << " written=" << st2.written.load()
                   << " dup=" << st2.duplicates.load() << "\n";
@@ -2625,7 +2647,7 @@ static int self_test() {
     c.no_summary = true;
     Stats st3;
     std::string err3;
-    Scanner sc3(c);
+    Scanner sc3(c, progress);
     if (!sc3.run(st3, &err3) || st3.written.load() != 2 || st3.duplicates.load() != 1) {
         std::cerr << "output self-scan skip failed: " << err3 << " written=" << st3.written.load()
                   << " dup=" << st3.duplicates.load() << "\n";
@@ -2648,7 +2670,7 @@ static int self_test() {
         f2 << "https://c.test/:writer:" << large_field << '\n';
     }
     Args da;
-    da.dedupe_only = true;
+    da.mode = Mode::Dedupe;
     da.paths.push_back(tmp.string());
     da.output = (tmp / "deduped.txt").string();
     da.format = "txt";
@@ -2661,7 +2683,7 @@ static int self_test() {
     da.include_globs.push_back("dedupe_*.txt");
     Stats dst;
     std::string derr;
-    DirectoryDeduper dd(da);
+    DirectoryDeduper dd(da, progress);
     if (!dd.run(dst, &derr) || dst.written.load() != 4 || dst.duplicates.load() != 2) {
         std::cerr << "standalone dedupe failed: " << derr << " written=" << dst.written.load()
                   << " dup=" << dst.duplicates.load() << "\n";
@@ -2714,16 +2736,35 @@ int main(int argc, char** argv) {
     std::cin.tie(&std::cout);
     std::cout << std::unitbuf;
     std::cerr << std::unitbuf;
-    std::string err;
-    Args args = parse_args(argc, argv, &err);
-    if (!err.empty()) { std::cerr << err << "\n"; return 2; }
-    if (args.help) { print_help(); return 0; }
-    if (args.version) { std::cout << "rgs-native " << APP_VERSION << '\n'; return 0; }
-    if (args.self_test) return self_test();
-    if (args.interactive) return run_interactive_cli();
-    if (args.dedupe_interactive) return run_interactive_dedupe();
-    if (args.gui) return run_gui_server();
-    if (args.dedupe_only) return run_dedupe_only(args);
-    if (args.scan) return run_scan(args);
-    return run_start_menu();
+    try {
+#ifdef _WIN32
+        // The narrow CRT argv can lose Chinese characters before the CLI parser sees them.
+        auto wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (!wide) throw std::runtime_error("无法读取 Windows 命令行。");
+        std::vector<std::string> utf8(argc);
+        std::vector<char*> arguments(argc);
+        for (int i = 0; i < argc; ++i) {
+            utf8[i] = path_utf8(wide[i]);
+            arguments[i] = utf8[i].data();
+        }
+        LocalFree(wide);
+        argv = arguments.data();
+#endif
+        Args args;
+        try {
+            parse_args(argc, argv, args);
+        } catch (const std::exception& error) {
+            return run_cli_task(std::move(args), exception_text(error));
+        }
+        if (args.mode == Mode::Help) { print_help(); return 0; }
+        if (args.mode == Mode::Version) { std::cout << "rgs-native " << APP_VERSION << '\n'; return 0; }
+        if (args.mode == Mode::SelfTest) return self_test();
+        if (args.mode == Mode::Menu) return run_start_menu();
+        if (args.mode == Mode::Gui) return run_gui_server();
+        if (args.interactive) return run_interactive(args.mode);
+        return run_cli_task(std::move(args));
+    } catch (const std::exception& error) {
+        std::cerr << "错误 / Error: " << exception_text(error) << '\n';
+        return 2;
+    }
 }

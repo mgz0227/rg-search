@@ -8,39 +8,86 @@ static std::string progress_time(uint64_t seconds) {
            std::to_string(seconds % 60) + "s";
 }
 
+static std::string elapsed_text(double seconds) {
+    if (seconds >= 60) return progress_time(static_cast<uint64_t>(seconds));
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(3) << seconds << 's';
+    return text.str();
+}
+
+static std::string result_counts(Mode mode, const Stats& stats) {
+    std::ostringstream text;
+    if (mode == Mode::Split) {
+        text << "parts=" << stats.parts << " oversized_lines=" << stats.oversized_lines;
+    } else {
+        text << "written=" << stats.written << " parsed=" << stats.parsed_triples
+             << " duplicates=" << stats.duplicates;
+        if (mode == Mode::Scan) text << " matched=" << stats.field_hits;
+        else text << " lines=" << stats.candidate_lines << " skipped_lines="
+                  << stats.candidate_lines.load() - stats.parsed_triples.load();
+    }
+    text << " files=" << stats.files_scanned << " input_bytes=" << stats.bytes_scanned
+         << " output_bytes=" << stats.output_bytes << " errors=" << stats.errors;
+    return text.str();
+}
+
+static std::string log_line(std::string text) {
+    for (char& ch : text)
+        if (ch == '\r' || ch == '\n') ch = ' ';
+    return text;
+}
+
+// Write each record with a single append, including when separate processes finish together.
+static bool append_task_summary(const fs::path& path, const std::string& line) {
+#ifdef _WIN32
+    const auto file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) && written == line.size();
+    return CloseHandle(file) && ok;
+#else
+    const int file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (file < 0) return false;
+    const auto written = ::write(file, line.data(), line.size());
+    return ::close(file) == 0 && written == static_cast<ssize_t>(line.size());
+#endif
+}
+
 // Phase changes and timed reports share a mutex. Workers update byte counters in batches.
-class DedupeProgress {
+class TaskProgress {
 public:
-    void start(const Args& args) {
+    using Sink = std::function<bool(const std::string&, uint64_t, uint64_t)>;
+
+    void start(const Args& args, Sink sink = {}) {
+        sink_ = std::move(sink);
         quiet_ = args.quiet;
+        mode_ = args.mode;
+        if (mode_ == Mode::Scan) { task_ = "scan"; label_ = "检索"; }
+        if (mode_ == Mode::Split) { task_ = "split"; label_ = "分割"; }
         std::error_code ec;
         const auto dir = executable_directory(ec);
         if (!dir.empty()) {
+            summary_ = dir / "rgs-summary.log";
             auto stamp = now_iso();
             std::replace(stamp.begin(), stamp.end(), ':', '-');
             const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
-            const auto path = dir / ("dedupe-" + stamp + "-" + std::to_string(current_process_id_number()) +
+            const auto path = dir / (task_ + "-" + stamp + "-" + std::to_string(current_process_id_number()) +
                                      "-" + std::to_string(tick) + ".log");
             log_path_ = path_utf8(path);
             log_.open(path, std::ios::binary | std::ios::app);
             if (!log_) ec.assign(errno, std::generic_category());
         }
         if (log_.is_open()) {
-            std::string output = diagnostic_utf8(args.output);
-            try {
-                const auto path = fs::absolute(args.output, ec);
-                if (!ec) output = path_utf8(path);
-            } catch (const fs::filesystem_error&) {
-                // Log the original argument if the platform cannot represent it as a path.
-            }
             log_event("START", "开始 pid=" + std::to_string(current_process_id_number()) +
-                      " output=" + output +
+                      " output=" + display_path(args.output) + " format=" + args.format +
                       " resume=" + (args.resume ? "yes" : "no"));
-            if (!quiet_) std::cerr << "去重日志: " << log_path_ << '\n';
+            if (!quiet_) std::cerr << label_ << "日志: " << log_path_ << '\n';
         } else {
-            std::cerr << "警告: 无法在程序目录创建去重日志 " << log_path_
+            std::cerr << "警告: 无法在程序目录创建" << label_ << "日志 " << log_path_
                       << (ec ? " " + diagnostic_utf8(ec.message()) : "") << '\n';
-            if (quiet_) return;
+            log_path_.clear();
+            if (quiet_ && !sink_) return;
         }
         worker_ = std::jthread([this](std::stop_token stop) {
             std::unique_lock lock(mutex_);
@@ -52,10 +99,20 @@ public:
         });
     }
 
+    const fs::path& summary_path() const { return summary_; }
+    const std::string& log_path() const { return log_path_; }
+    bool has_output() const { return published_; }
+
+    void report() {
+        std::lock_guard lock(mutex_);
+        if (!quiet_ && !phase_.empty()) print(false);
+    }
+
     void phase(std::string name, uint64_t total = 0, uint64_t already_done = 0) {
         if (!worker_.joinable()) return;
         std::lock_guard lock(mutex_);
-        if (!phase_.empty()) print(true, !live_);
+        if (!phase_.empty() && (total_ || phase_ == "枚举输入文件"))
+            print(true, !live_);
         phase_ = std::move(name);
         total_ = total;
         initial_ = done = already_done;
@@ -74,24 +131,37 @@ public:
     void published() {
         std::lock_guard lock(mutex_);
         published_ = true;
-        log_event("PUBLISHED", "结果文件已提交 written=" + std::to_string(written.load()) +
+        log_event("PUBLISHED", std::string("结果文件已提交 ") + (mode_ == Mode::Split ? "parts=" : "written=") +
+                  std::to_string(written.load()) +
                   " bytes=" + std::to_string(output_bytes.load()));
     }
 
-    void finish(bool ok, const std::string& error, const Stats& stats, double elapsed) {
+    void finish(const Args& args, bool ok, const std::string& error, const Stats& stats, double elapsed) {
         if (worker_.joinable()) {
             worker_.request_stop();
             worker_.join();
         }
         end_line();
-        if (ok) {
-            log_event("COMPLETED", "已完成 parsed=" + std::to_string(stats.parsed_triples.load()) +
-                      " written=" + std::to_string(stats.written.load()) +
-                      " duplicates=" + std::to_string(stats.duplicates.load()) +
-                      " elapsed=" + progress_time(static_cast<uint64_t>(elapsed)));
-        } else {
-            log_event("FAILED", "失败 phase=" + phase_ + " published=" + (published_ ? "yes" : "no") +
-                      " written=" + std::to_string(written.load()) + " error=" + error);
+        const std::string event = ok ? "COMPLETED" : "FAILED";
+        std::string detail = label_ + (ok ? "已完成 " : "失败 ");
+        if (!ok) detail += "phase=" + phase_ + " published=" + (published_ ? "yes " : "no ");
+        detail += result_counts(mode_, stats) + " elapsed=" + elapsed_text(elapsed);
+        if (!ok) detail += " error=" + error;
+        log_event(event, detail);
+        if (summary_.empty()) return;
+        auto line = "rgs-native " + now_iso() + " " + event + " task=" + task_ + " " + detail +
+                    " format=" + args.format + " output=" + display_path(args.output);
+        if (args.paths.size() == 1) line += " input=" + display_path(args.paths.front());
+        else line += " input_paths=" + std::to_string(args.paths.size());
+        if (mode_ == Mode::Split) line += " prefix=" + path_utf8(args.split_prefix) + " size=" + args.split_size;
+        if (!args.summary.empty()) line += " summary=" + display_path(args.summary);
+        if (!log_path_.empty()) line += " log=" + log_path_;
+        std::error_code ec;
+        if ((fs::exists(summary_, ec) && (!fs::is_regular_file(summary_, ec) ||
+             (fs::file_size(summary_, ec) && !is_task_log(summary_)))) ||
+            !append_task_summary(summary_, log_line(line) + '\n')) {
+            std::cerr << "警告: 无法追加任务汇总日志 " << path_utf8(summary_) << '\n';
+            summary_.clear();
         }
     }
 
@@ -100,17 +170,12 @@ public:
 private:
     void log_event(std::string_view event, std::string_view detail) {
         if (!log_.is_open()) return;
-        log_ << now_iso() << ' ' << event << ' ';
-        for (char ch : detail) {
-            if (ch == '\n') log_ << "\\n";
-            else if (ch == '\r') log_ << "\\r";
-            else log_.put(ch);
-        }
-        log_ << std::endl;  // Keep the last phase even if the process is killed.
+        log_ << now_iso() << ' ' << event << ' ' << log_line(std::string(detail)) << std::endl;
         if (!log_) {
             log_.close();
             end_line();
-            std::cerr << "警告: 去重日志写入失败 " << log_path_ << '\n';
+            std::cerr << "警告: 日志写入失败 " << log_path_ << '\n';
+            log_path_.clear();
         }
     }
 
@@ -148,21 +213,24 @@ private:
     }
 
     void print(bool log_now, bool console = true) {
-        if (!log_now && quiet_) return;
+        if (!log_now && quiet_ && !sink_) return;
         auto secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
         uint64_t bytes = done.load();
         double speed = secs > 0 ? (bytes - initial_) / secs : 0;
         const auto elapsed = progress_time(static_cast<uint64_t>(secs));
         const auto eta = speed > 0 && bytes < total_ ? progress_time(static_cast<uint64_t>((total_ - bytes) / speed)) : "";
         std::ostringstream s;
-        s << "[去重] " << phase_ << std::fixed << std::setprecision(1);
+        const bool input_phase = phase_ == "扫描" || mode_ == Mode::Split;
+        s << '[' << label_ << "] " << phase_ << std::fixed << std::setprecision(1);
         if (total_) {
-            s << ' ' << 100.0 * bytes / total_ << (phase_ == "扫描" ? "% 输入已读 " : "% 分块已读 ")
+            s << ' ' << 100.0 * bytes / total_ << (input_phase ? "% 输入已读 " : "% 分块已读 ")
               << bytes / 1048576.0 << '/'
               << total_ / 1048576.0 << " MiB " << speed / 1048576.0 << " MiB/s";
             if (!eta.empty()) s << " ETA " << eta;
         }
         if (phase_ == "枚举输入文件") s << " 已匹配 " << matched << " 个文件";
+        else if (mode_ == Mode::Split) s << " 已分 " << written << " 份";
+        else if (mode_ == Mode::Scan) s << " 文件 " << files << '/' << matched << " 已写 " << written << " 行";
         else if (phase_ == "扫描") {
             s << " 文件 " << files << '/' << matched << " 分块 " << chunks
               << " 排序中 " << sorting << " 落盘中 " << spilling;
@@ -177,6 +245,7 @@ private:
             log_event("PROGRESS", line);
             last_log_ = std::chrono::steady_clock::now();
         }
+        if (sink_ && !sink_(line, bytes, total_)) sink_ = {};
         if (quiet_ || !console) return;
         const int columns = terminal_width();
         if (columns <= 0) {
@@ -208,9 +277,11 @@ private:
             }
             if (!eta.empty()) field("剩", eta);
             field("用时", elapsed);
-            if (total_) field(phase_ == "扫描" ? "输入" : "分块", bytes / unit, '/', total_ / unit, suffix);
+            if (total_) field(input_phase ? "输入" : "分块", bytes / unit, '/', total_ / unit, suffix);
             if (phase_ == "枚举输入文件") field("文件", matched.load());
-            if (phase_ == "扫描") {
+            if (mode_ == Mode::Split) field("已分", written.load(), "份");
+            else if (mode_ == Mode::Scan) field("已写", written.load(), "行");
+            else if (phase_ == "扫描") {
                 field("文件", files.load(), '/', matched.load());
                 field("分块", chunks.load());
                 field("排序", sorting.load());
@@ -232,7 +303,11 @@ private:
 
     mutable std::mutex mutex_;
     std::condition_variable_any wake_;
+    Sink sink_;
     std::string phase_;
+    Mode mode_ = Mode::Dedupe;
+    std::string task_ = "dedupe", label_ = "去重";
+    fs::path summary_;
     std::ofstream log_;
     std::string log_path_;
     bool quiet_ = false, published_ = false;

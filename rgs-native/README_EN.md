@@ -1,6 +1,6 @@
 # rgs-native
 
-`rgs-native` is a brand-new **C++20 native A/B/C field searcher**.
+`rgs-native` is a C++20 tool for A/B/C field search, standalone de-duplication and line-preserving TXT splitting.
 
 It does not use Python, SQLite, or a ripgrep subprocess in the default fast path. The core pipeline is:
 
@@ -26,7 +26,8 @@ The `A` field may be a URL. The parser understands `https://` and common URL por
 
 - **No Python**: one native C++20 executable.
 - Searches de-duplicate matches in memory. Standalone directory de-duplication uses an external merge sort.
-- Run `rgs` to choose interactive search, standalone de-duplication, or the browser GUI.
+- Run `rgs` to choose search, standalone de-duplication, the browser GUI or TXT splitting. All three tasks accept an output directory.
+- Each task writes a detailed log and appends its outcome to `rgs-summary.log` beside the executable.
 - **Interactive CLI wizard**: Chinese prompts for fast local scanning.
 - **Browser GUI**: starts a local `127.0.0.1` web interface.
 - **Parse and search on the fly**: no intermediate JSONL or full-result buffering.
@@ -42,7 +43,7 @@ The `A` field may be a URL. The parser understands `https://` and common URL por
 
 ## Build
 
-Run `rgs --version` to see the build version. Release builds use the Git tag (for example, `v5.7.1`). Direct source builds default to `dev`.
+Run `rgs --version` to see the build version. Release builds use the Git tag (for example, `v5.8.0`). Direct source builds default to `dev`.
 
 ### Linux / macOS
 
@@ -74,7 +75,7 @@ build_windows_mingw.bat
 Manual command:
 
 ```bat
-g++ -std=c++20 -O3 -DNDEBUG -pthread src\rgs.cpp -lws2_32 -o rgs.exe
+g++ -std=c++20 -O3 -DNDEBUG -pthread src\rgs.cpp -lws2_32 -lshell32 -o rgs.exe
 rgs.exe --self-test
 ```
 
@@ -94,6 +95,7 @@ Menu:
 1) Interactive fast CLI
 2) Standalone de-duplication
 3) Browser GUI
+4) Split TXT at line boundaries
 q) Quit
 ```
 
@@ -122,6 +124,43 @@ http://127.0.0.1:17627/
 ```
 
 ---
+
+## Output directories, names and formats
+
+All three tasks create the directory specified by `--output-dir`. The wizard accepts a directory followed by a filename or prefix. In the GUI, each tab keeps its own settings and previews the output name. Relative paths use the working directory where you started the program.
+
+```bash
+./rgs scan -p ./data -k station --output-dir ./results/search -o stations.jsonl
+./rgs dedupe -p ./data --glob "*.txt" --output-dir ./results/unique -o readings.txt --resume
+./rgs split -p ./results/unique/readings.txt --size 500M --output-dir ./results/parts
+```
+
+The default names are `rg_abc_results.csv` for search and `rg_abc_deduped.txt` for de-duplication. In the wizard, enter just `csv`, `txt` or `jsonl` to keep the default stem. On the CLI, use `-o` for a full path or combine `--output-dir` with `-o` and a filename.
+
+The tool infers the format from `.csv`, `.txt` or `.jsonl`. It adds an extension to new extensionless names and adjusts known extensions to match an explicit `--format`. If this adjustment would overwrite an existing file, enter that filename explicitly. Existing checkpoints retain their recorded paths. Choose CSV or JSONL for full metadata. TXT writes one `A:B:C` record per line.
+
+## Standalone TXT splitting
+
+Choose menu option `4`, run `./rgs split` for the wizard or select the TXT tab in the GUI. Select the completed TXT file after de-duplication. Splitting reads the original without parsing, sorting or removing records.
+
+```bash
+./rgs split -p ./readings.txt --size 1.5G --output-dir ./parts --prefix readings
+```
+
+- `--size` defaults to `1G`. Bare numbers mean bytes. `K`, `M`, `G` and `T` are powers of 1024. Forms such as `512MB` and `64MiB` also work.
+- The default directory is `readings_split` alongside the input. Files are named `readings.part000001.txt`, `readings.part000002.txt` and so on. Existing parts with the same prefix stop the job. An empty input produces zero parts.
+- Each part holds as many complete lines as fit. A single oversized line gets its own part and counts toward `oversized_lines`. The tool preserves blank lines, ordering, LF, CRLF, lone CR and an unterminated final line.
+- UTF-8 and BOM-marked UTF-16/32 inputs retain their original bytes, including the original BOM position. Concatenating the parts in filename order in binary mode restores the original.
+- Parts are staged under `.rgs-split.tmp.*` in the output directory until input size and modification time have been checked. Forced termination may leave staging files or partial results. Splitting has no resume mode. Confirm the old process has stopped and retry in an empty directory.
+
+## Task history and progress
+
+All three tasks write UTF-8 logs beside the executable regardless of the working directory, output directory, `--quiet` or optional `--summary` setting.
+
+- `rgs-summary.log` receives one line per finished task. `COMPLETED` marks success. `FAILED` includes the phase, reason and publication status. Each entry includes time, duration, output, byte and row or part counts, and the detailed log path.
+- Each `scan-*.log`, `dedupe-*.log` or `split-*.log` records `START`, phase changes and progress every minute. `PUBLISHED` confirms that the result was committed. If the process exits without a final status, inspect the last progress entry. Log write errors produce a warning.
+- `--summary FILE` writes a separate JSON report for that run. If writing the report fails after publication, the result remains available.
+- Terminal and GUI progress follow the current phase. Closing the page leaves an active job running while the server process stays open.
 
 ## Fastest recommended command
 
@@ -236,7 +275,7 @@ A,B,C,file,line,source_line,matches
 
 ### Write a summary JSON
 
-Summary output is off by default to reduce extra I/O. Enable it with:
+Per-task JSON is optional. Use `--summary` to choose its path.
 
 ```bash
 ./rgs scan -p ./data -k alice --field B -o result.csv --summary summary.json
@@ -254,9 +293,13 @@ Summary output is off by default to reduce extra I/O. Enable it with:
 | `-p, --path` | file or directory; repeatable |
 | `-k, --keyword` | keyword; repeatable |
 | `--keyword-file` | one keyword per line |
-| `-o, --output` | output file |
+| `--output-dir DIR` | create and use this directory for any of the three tasks |
+| `-o, --output` | file name or path for search and de-duplication, directory for split |
+| `split` | split a single TXT file |
+| `-s, --size` | target part size, default `1G` |
+| `--prefix` | part filename prefix, defaults to the input stem |
 | `--field ANY/A/B/C` | field to search, default `B` |
-| `--format csv/txt/jsonl` | output format, default `csv` |
+| `--format csv/txt/jsonl` | default `csv` for search, `txt` for de-duplication |
 | `--columns abc/full` | `abc` is fastest; `full` includes metadata |
 | `--parse urlpath/url/simple` | A/B/C parser |
 | `--regex` | use regex; fixed strings are faster |
@@ -284,11 +327,9 @@ Terminal progress updates in place on one line every five seconds and at phase c
 
 The scanner reports input bytes and chunk status. Intermediate merges report each group separately. During final output, the read percentage uses the total serialized chunk bytes. Rows and bytes written measure the generated output. Each chunk record stores an eight-byte length for each of A, B and C, so the chunks can be larger than the original text.
 
-Each standalone run writes a UTF-8 `dedupe-*.log` file beside the executable, including in quiet mode and when launched from another working directory. Sort by modification time to find the latest run. The program displays the full log path at startup unless quiet mode is enabled. Each log records the PID, output path, phase changes and progress at one-minute intervals. If the executable directory is read-only, the program warns and continues deduplicating.
+Search and de-duplication parse each physical line independently. LF, CRLF and lone CR are recognized, including across buffer boundaries. Blank or malformed lines are skipped and counted as `skipped_lines` during de-duplication. Sorting moves entire records together. Full columns retain the selected source line and line number.
 
-`PUBLISHED` confirms that the result file was committed. `COMPLETED` confirms success and includes the written and duplicate counts. `FAILED` records the phase, error, and whether the result was committed. If the process exits without either final status, check the last progress entry. A log write error produces a warning.
-
-Choose option `2` in the menu or run `./rgs dedupe` for the interactive wizard, which enables checkpoints by default. At the output prompt, enter an existing directory or end a new directory with `/`. The wizard uses `rg_abc_deduped.txt`, `.csv` or `.jsonl` according to the selected format. Enter a full file path to choose a custom name. In scripts, pass `--resume` on the first run.
+Choose option `2` in the menu or run `./rgs dedupe` for the interactive wizard, which enables checkpoints by default. In scripts, pass `--resume` on the first run.
 
 ```bash
 ./rgs dedupe -p ./data -o deduped.txt --glob "*.txt" --resume

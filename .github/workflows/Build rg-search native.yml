@@ -109,6 +109,7 @@ jobs:
           python3 "$SRC_DIR/tests/test_resume.py" ./dist/rgs-linux-x64
           python3 "$SRC_DIR/tests/test_progress.py" ./dist/rgs-linux-x64
           python3 "$SRC_DIR/tests/test_output_directory.py" ./dist/rgs-linux-x64
+          python3 "$SRC_DIR/tests/test_split.py" ./dist/rgs-linux-x64
           printf 'q\n' | timeout 10s ./dist/rgs-linux-x64 --menu
           file dist/rgs-linux-x64
 
@@ -121,7 +122,7 @@ jobs:
             -include "$RUNNER_TEMP/rgs-version.h" \
             -finput-charset=UTF-8 -fexec-charset=UTF-8 \
             -static -static-libgcc -static-libstdc++ \
-            "$SRC_DIR/src/rgs.cpp" -o dist/rgs-windows-x64.exe -lws2_32
+            "$SRC_DIR/src/rgs.cpp" -o dist/rgs-windows-x64.exe -lws2_32 -lshell32
           x86_64-w64-mingw32-strip dist/rgs-windows-x64.exe || true
           file dist/rgs-windows-x64.exe
 

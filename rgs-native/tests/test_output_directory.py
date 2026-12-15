@@ -1,4 +1,4 @@
-"""Exercise output directories and existing filename inputs in the dedupe wizard."""
+"""Exercise output resolution, publication and task logs across the CLI and wizards."""
 
 import json
 import os
@@ -20,10 +20,12 @@ def exercise(binary, root):
 
     def run(destination, fmt="txt", success=True, more=()):
         answers = ("\n".join([f'"{source.name}"', destination, fmt, *more]) + "\n").encode("utf-8")
-        previous = set(app.glob("*.log"))
+        previous = set(app.glob("dedupe-*.log"))
         result = subprocess.run([binary, "dedupe"], cwd=root, env=env, input=answers, capture_output=True, timeout=30)
         assert (result.returncode == 0) == success, result.stderr
-        new_log, = set(app.glob("*.log")) - previous
+        new_log, = set(app.glob("dedupe-*.log")) - previous
+        last = (app / "rgs-summary.log").read_text(encoding="utf-8").splitlines()[-1]
+        assert new_log.name in last and ("COMPLETED" if success else "FAILED") in last
         if success:
             result.stdout.decode("utf-8")
         else:
@@ -54,6 +56,68 @@ def exercise(binary, root):
     (folder / "rg_abc_deduped.txt").mkdir()
     run(str(folder), success=False)
     assert (folder / "rg_abc_deduped.txt").is_dir()
+
+    run("新建目录", "自定义.jsonl")
+    custom_json = root / "新建目录" / "自定义.jsonl"
+    assert [json.loads(line)["A"] for line in custom_json.read_bytes().splitlines()] == ["a", "b"]
+
+    history = app / "rgs-summary.log"
+
+    def task(mode, *args, success=True, answers=None):
+        previous = history.read_bytes()
+        result = subprocess.run([binary, mode, *args], cwd=root, env=env, input=answers,
+                                capture_output=True, timeout=30)
+        assert (result.returncode == 0) == success, result.stderr
+        if "--quiet" in args and success:
+            assert not result.stdout and not result.stderr
+        current = history.read_bytes()
+        assert current.startswith(previous)
+        record, = current[len(previous):].decode("utf-8").splitlines()
+        status = "COMPLETED" if success else "FAILED"
+        assert f"{status} task={'scan' if mode == '--cli' else mode} " in record, record
+        detail = Path(record.rsplit(" log=", 1)[1])
+        assert detail.parent.samefile(app) and status in detail.read_text(encoding="utf-8")
+        assert "elapsed=" in record and "output_bytes=" in record
+        return record
+
+    # The wizard accepts a new directory without a trailing slash, separately from the file name.
+    task("--cli", answers=f'"{source}"\n\nstation\n\n新建目录\n检索结果.txt\n'.encode())
+    assert (custom_json.parent / "检索结果.txt").read_bytes() == b"b:station:2\na:station:1\n"
+
+    scan = ["-p", source, "-k", "station", "--output-dir", folder, "--quiet"]
+    task("scan", *scan, "--format", "jsonl", "--columns", "full", "--no-summary")
+    rows = [json.loads(row) for row in (folder / "rg_abc_results.jsonl").read_bytes().splitlines()]
+    assert [row["A"] for row in rows] == ["b", "a"]
+    assert rows[0]["file"] == source.as_posix()
+    task("scan", *scan, "-o", "name.txt", "--format", "CSV")
+    assert (folder / "name.csv").read_bytes() == b"\xef\xbb\xbfA,B,C\nb,station,2\na,station,1\n"
+    assert not (folder / "name.txt").exists()
+    task("scan", *scan, "-o", "name.txt", "--format", "csv", success=False)
+    task("dedupe", "-p", source, "--output-dir", folder, "-o", "按站点", "--resume", "--quiet")
+    assert (folder / "按站点.txt").read_bytes() == expected
+    assert not list(folder.glob("*.rgs-resume"))
+    task("scan", *scan, "-o", "nested/result.txt", success=False)
+    task("scan", "-p", source, "-k", "station", "-o", source, success=False)
+    task("dedupe", "-p", source, "--summary", source, success=False)
+    task("scan", *scan, "-o", "name.csv", "--summary", folder / "name.csv", success=False)
+    task("scan", *scan, "-o", "name.csv", "--summary", history, success=False)
+    task("scan", *scan, "-p", "missing.txt", "-o", "name.csv", success=False)
+    assert (folder / "name.csv").read_bytes().startswith(b"\xef\xbb\xbfA,B,C\nb,station,2")
+    record = task("scan", *scan, "-o", "committed.txt", "--summary", folder, success=False)
+    assert "published=yes" in record and "error=" in record
+    assert (folder / "committed.txt").is_file()
+    assert not list(folder.glob("*.tmp.*"))
+    assert source.read_bytes() == b"b:station:2\na:station:1\nb:station:2\n"
+    assert not list(root.glob("*.log"))
+    for mode, args in [("scan", [*scan, "--threads", "-1"]),
+                       ("dedupe", ["-p", source, "--memory", "5oops"]),
+                       ("scan", [*scan, "--keyword-file", "does-not-exist.txt"])]:
+        record = task(mode, *args, success=False)
+        assert "phase=检查参数" in record and "published=no" in record
+    records = history.read_bytes()
+    for option in ("--help", "--version", "--self-test"):
+        subprocess.run([binary, option], cwd=root, check=True, capture_output=True, timeout=30)
+    assert history.read_bytes() == records
 
 
 if __name__ == "__main__":

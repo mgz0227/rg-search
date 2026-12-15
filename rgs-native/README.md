@@ -1,6 +1,6 @@
 # rgs-native
 
-`rgs-native` 是一套全新的 **C++20 原生 A/B/C 三段式极速检索工具**。
+`rgs-native` 是一个 C++20 本地文件工具，支持 A/B/C 检索、独立去重和按行分割 TXT。
 
 它不再使用 Python，不使用 SQLite，也不再默认调用 ripgrep。核心检索路径是：
 
@@ -26,7 +26,8 @@ https://example.com:8443/path:user:pa:ss
 
 - **无 Python**：单个 C++20 原生可执行文件。
 - 检索时用内存集合去重，独立目录去重时用外部归并排序。
-- 直接运行 `rgs` 可选择交互式检索、独立去重或 GUI。
+- 直接运行 `rgs` 可选择检索、独立去重、浏览器 GUI 或 TXT 分割。三个任务都能指定输出目录。
+- 可执行文件旁的 `rgs-summary.log` 汇总每次任务的结果，另有每次运行的进度日志。
 - **CLI 交互式向导**：选择 CLI 后继续用中文向导输入参数。
 - **浏览器 GUI**：选择 GUI 后启动本地 `127.0.0.1` Web 界面。
 - **边解析边检索**：不先生成中间文件，不先攒全量结果。
@@ -42,7 +43,7 @@ https://example.com:8443/path:user:pa:ss
 
 ## 编译
 
-可用 `rgs --version` 查看版本。Release 构建使用 Git 标签（如 `v5.7.1`），直接从源码编译默认显示 `dev`。
+可用 `rgs --version` 查看版本。Release 构建使用 Git 标签（如 `v5.8.0`），直接从源码编译默认显示 `dev`。
 
 ### Linux / macOS
 
@@ -74,7 +75,7 @@ build_windows_mingw.bat
 也可以手动编译：
 
 ```bat
-g++ -std=c++20 -O3 -DNDEBUG -pthread src\rgs.cpp -lws2_32 -o rgs.exe
+g++ -std=c++20 -O3 -DNDEBUG -pthread src\rgs.cpp -lws2_32 -lshell32 -o rgs.exe
 rgs.exe --self-test
 ```
 
@@ -94,6 +95,7 @@ rgs.exe --self-test
 1) CLI 交互式极速检索
 2) 独立交互式去重
 3) GUI 浏览器界面
+4) TXT 按行分割
 q) 退出
 ```
 
@@ -122,6 +124,43 @@ http://127.0.0.1:17627/
 ```
 
 ---
+
+## 输出目录、文件名和格式
+
+三个任务都可以通过 `--output-dir` 指定输出目录，目录不存在时会自动创建。向导中先填目录，再填文件名或分片前缀。浏览器页面可切换任务，分别填写输出目录并预览文件名。相对路径从启动程序时的工作目录算起。
+
+```bash
+./rgs scan -p ./data -k station --output-dir ./results/search -o stations.jsonl
+./rgs dedupe -p ./data --glob "*.txt" --output-dir ./results/unique -o readings.txt --resume
+./rgs split -p ./results/unique/readings.txt --size 500M --output-dir ./results/parts
+```
+
+检索默认输出 `rg_abc_results.csv`，独立去重默认输出 `rg_abc_deduped.txt`。向导中只填 `csv`、`txt` 或 `jsonl` 可使用默认主文件名。命令行可单独用 `-o` 指定完整文件路径，配合 `--output-dir` 时 `-o` 只填文件名。
+
+检索和去重根据 `.csv`、`.txt` 或 `.jsonl` 推断格式。新建的无扩展名文件会补上后缀，指定 `--format` 会调整已知后缀。若自动改名会覆盖已有文件，需明确填写目标文件名。原有断点沿用已记录的路径。完整列请选 CSV 或 JSONL，TXT 始终写成一行一条 `A:B:C`。
+
+## 独立 TXT 分割
+
+菜单选 `4`、直接运行 `./rgs split` 或在 GUI 中选择「TXT 分割」。去重完成后，单独选择生成的 TXT 即可切分。分割只读源文件，无需关键词，也不会解析、排序或再次去重。
+
+```bash
+./rgs split -p ./readings.txt --size 1.5G --output-dir ./parts --prefix readings
+```
+
+- `--size` 默认 `1G`，纯数字按字节。`K`、`M`、`G`、`T` 按 1024 进位，也接受 `512MB`、`64MiB` 等写法。
+- 默认在源文件旁创建 `readings_split`，依次写入 `readings.part000001.txt`、`readings.part000002.txt` 等。已有同前缀分片时停止并提示更换目录或前缀。空文件生成零份。
+- 每份在大小上限内尽量容纳完整行。单行超过上限时独占一份，并计入 `oversized_lines`。保留空行、原始顺序、`LF`、`CRLF`、单独的 `CR` 和末尾没有换行的最后一行。
+- 按字节保留原文，支持 UTF-8 和带 BOM 的 UTF-16、UTF-32。BOM 只在原位置出现。按文件名顺序以二进制方式拼接可还原源文件。
+- 分割先在输出目录的 `.rgs-split.tmp.*` 子目录中暂存，确认源文件大小和修改时间未变后再提交。强制退出可能留下暂存目录或部分分片。分割没有断点续跑，重试前请确认旧任务已退出并使用空目录。
+
+## 任务汇总与进度
+
+检索、去重、分割都在**可执行文件所在目录**写 UTF-8 日志，独立于输出目录和工作目录。`--quiet` 只隐藏进度和完成提示。即使没有指定 `--summary`，仍会记日志。
+
+- `rgs-summary.log` 每次任务结束追加一行。`COMPLETED` 表示成功，`FAILED` 记录失败阶段、原因和结果是否已经提交。每行还包含时间、耗时、输出位置、字节数、行数或分片数及详细日志路径。
+- `scan-*.log`、`dedupe-*.log`、`split-*.log` 从 `START` 开始记录阶段切换和每分钟的进度。`PUBLISHED` 表示结果已经提交。若进程退出且没有结束记录，可查看最后一条进度。程序目录不可写时会警告。
+- `--summary FILE` 可另外输出本次任务的 JSON 统计。程序会单独报告结果已经写好、但后续摘要写入失败的情况。
+- 浏览器和终端按阶段刷新进度。关闭浏览器页面后，只要后台程序仍在运行，任务就会继续。可用汇总日志确认最终结果。
 
 ## 最快推荐命令
 
@@ -246,7 +285,7 @@ A,B,C,file,line,source_line,matches
 
 ### 写 summary JSON
 
-默认不写 summary，减少额外 IO。需要时：
+单次 JSON 摘要默认关闭。可用 `--summary` 指定路径。
 
 ```bash
 ./rgs scan -p ./data -k alice --field B -o result.csv --summary summary.json
@@ -264,9 +303,13 @@ A,B,C,file,line,source_line,matches
 | `-p, --path` | 文件或目录，可重复 |
 | `-k, --keyword` | 关键词，可重复 |
 | `--keyword-file` | 一行一个关键词 |
-| `-o, --output` | 输出文件 |
+| `--output-dir DIR` | 三个任务通用，自动创建目录 |
+| `-o, --output` | 检索或去重的文件名或路径。分割时表示目录 |
+| `split` | 独立分割一个 TXT |
+| `-s, --size` | 分片大小上限，默认 `1G` |
+| `--prefix` | 分片文件名前缀，默认使用原文件主名 |
 | `--field ANY/A/B/C` | 要检索的字段，默认 `B` |
-| `--format csv/txt/jsonl` | 输出格式，默认 `csv` |
+| `--format csv/txt/jsonl` | 检索默认 `csv`，独立去重默认 `txt` |
 | `--columns abc/full` | `abc` 最快；`full` 输出元数据 |
 | `--parse urlpath/url/simple` | 三段式解析器 |
 | `--regex` | 使用正则，通常比固定字符串慢 |
@@ -385,11 +428,9 @@ https://example.com/login:user:pass
 
 扫描显示输入文件的读取进度和分块状态。中间归并按组显示进度。最终回写的「分块已读」显示已处理和待处理的分块总字节数，「已写」显示实际生成的结果行数和大小。分块为 A/B/C 三个字段各存一个 8 字节长度，因此分块总量可能超过原始 TXT 大小。
 
-每次独立去重都会在可执行文件旁创建一份 `dedupe-*.log` UTF-8 日志，静默模式也会记录。例如运行 `K:\rg-search\rgs-windows-x64.exe` 时，日志直接保存在 `K:\rg-search\`，从其他工作目录启动也一样。按修改时间排序可找到最近一次运行。非静默模式会在启动时显示完整日志路径。日志记录进程号、结果路径、阶段切换和每分钟的进度。如果程序目录不可写，会提示警告并继续去重。
+检索和去重都按物理行解析，每条记录的 A、B、C 来自同一行。识别 `LF`、`CRLF` 和单独的 `CR`，跨缓冲区的长行会拼完整再解析。空行、缺少分隔符等无效行会跳过，独立去重在 `skipped_lines` 中单独计数。去重仍会按整条记录排序，`full` 列保留所选记录的原始行号和原文。
 
-日志中的 `PUBLISHED` 表示结果文件已提交。`COMPLETED` 表示整个任务成功结束，包含写出行数和去掉的重复数。`FAILED` 会给出失败阶段、错误原因和结果是否已经提交。若进程已退出且缺少这两种结束记录，表示无法确认正常结束，可查看最后一条进度。程序会在日志无法写入时提示。
-
-菜单选 `2` 或运行 `./rgs dedupe` 可打开独立去重向导，默认启用断点续跑。在“输出文件或目录”输入已有目录，或在新目录末尾加 `/`，程序会按所选格式生成 `rg_abc_deduped.txt`、`.csv` 或 `.jsonl`。也可直接填写完整文件路径来自定义名称。在脚本中，从第一次运行起就带上 `--resume`：
+菜单选 `2` 或运行 `./rgs dedupe` 可打开独立去重向导，默认启用断点续跑。命令行从第一次运行起就带上 `--resume`。
 
 ```bash
 ./rgs dedupe -p ./data -o deduped.txt --glob "*.txt" --resume
@@ -397,7 +438,7 @@ https://example.com/login:user:pass
 
 中断后，在原工作目录再次运行同一条命令。程序会复用已保存的扫描分块和已完成的中间归并组。如果在最终输出阶段中断，程序会从已保存的分块重新归并写出最终文件。续跑期间请保持输入文件列表、内容、修改时间和命令参数一致。
 
-从其他目录启动时，相对输出路径会指向新位置。可在向导的“输出文件或目录”或命令行的 `-o` 中填写断点记录的原输出文件完整路径。输入路径和 `--temp-dir` 也应指向原位置。
+从其他目录启动时，相对输出路径会指向新位置。可在向导的「输出目录」或命令行的 `-o` 中填写断点记录的原输出文件完整路径。输入路径和 `--temp-dir` 也应指向原位置。
 
 断点目录默认位于输出文件旁。上例使用 `deduped.txt.rgs-resume/`。如需放在其他磁盘，在首次运行和续跑时指定同一个 `--temp-dir DIR`，此时断点位于 `DIR/deduped.txt.rgs-resume/`。任务成功后会自动清理其中的分块和断点文件。
 
@@ -417,7 +458,7 @@ Windows 交叉编译：
 ```bash
 x86_64-w64-mingw32-g++ -std=c++20 -O3 -DNDEBUG \
   -static -static-libgcc -static-libstdc++ \
-  rgs-native/src/rgs.cpp -o rgs-windows-x64.exe -lws2_32
+  rgs-native/src/rgs.cpp -o rgs-windows-x64.exe -lws2_32 -lshell32
 ```
 
 ---
