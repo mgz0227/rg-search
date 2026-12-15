@@ -82,12 +82,14 @@ struct Args {
     std::vector<std::string> keyword_files;
     std::string field = "B";          // ANY, A, B, C
     std::string format;               // csv, txt, jsonl, or infer from output
-    std::string columns = "abc";      // abc, full
+    std::string columns = "abc";      // scan selects a subset of ABC, or full metadata
     std::string parse_mode = "urlpath"; // simple, url, urlpath
     std::string output;
     std::string output_dir;
     std::string split_prefix;
     std::string split_size = "1G";
+    bool split_directory = false;
+    bool split_recursive = true;
     std::string summary = "";
     bool regex = false;
     bool ignore_case = false;
@@ -112,6 +114,7 @@ struct Stats {
     std::atomic<uint64_t> files_seen{0};
     std::atomic<uint64_t> files_scanned{0};
     std::atomic<uint64_t> bytes_scanned{0};
+    std::atomic<uint64_t> lines_read{0};
     std::atomic<uint64_t> candidate_lines{0};
     std::atomic<uint64_t> parsed_triples{0};
     std::atomic<uint64_t> field_hits{0};
@@ -434,6 +437,24 @@ static bool is_checkpoint_dir(const fs::path& p) {
     return fs::exists(p / ".rgs-owner", ec) || fs::exists(p / ".rgs-owner-keep", ec);
 }
 
+static bool skip_input_subdirectory(const fs::path& path) {
+#ifdef _WIN32
+    // MinGW can report an NTFS junction as a regular directory. Avoid cycles
+    // and traversal outside the selected tree, but keep cloud-backed folders.
+    const auto attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        WIN32_FIND_DATAW data{};
+        const auto handle = FindFirstFileW(path.c_str(), &data);
+        if (handle == INVALID_HANDLE_VALUE)
+            throw fs::filesystem_error("Cannot inspect directory", path,
+                                       std::error_code(GetLastError(), std::system_category()));
+        FindClose(handle);
+        if (IsReparseTagNameSurrogate(data.dwReserved0)) return true;
+    }
+#endif
+    return is_checkpoint_dir(path);
+}
+
 static std::string path_utf8(const fs::path& path) {
     const auto text = path.u8string();
     return {text.begin(), text.end()};
@@ -610,11 +631,8 @@ private:
     std::array<Shard, SHARD_COUNT> shards_{};
 };
 
-static std::optional<TripleView> parse_simple(std::string_view line) {
-    line = trim_view(line);
-    size_t i = line.find(':');
+static std::optional<TripleView> fields_at(std::string_view line, size_t i, size_t j) {
     if (i == std::string_view::npos || i == 0) return std::nullopt;
-    size_t j = line.find(':', i + 1);
     if (j == std::string_view::npos || j <= i + 1) return std::nullopt;
     auto a = trim_view(line.substr(0, i));
     auto b = trim_view(line.substr(i + 1, j - i - 1));
@@ -623,6 +641,14 @@ static std::optional<TripleView> parse_simple(std::string_view line) {
     return TripleView{a, b, c};
 }
 
+static std::optional<TripleView> parse_simple(std::string_view line) {
+    line = trim_view(line);
+    const auto first = line.find(':');
+    if (first == line.npos) return std::nullopt;
+    return fields_at(line, first, line.find(':', first + 1));
+}
+
+// Retain the old URL heuristics only for partially sorted pre-v2 checkpoints.
 static std::optional<TripleView> parse_url(std::string_view line) {
     line = trim_view(line);
     if (line.empty()) return std::nullopt;
@@ -688,8 +714,87 @@ static std::optional<TripleView> parse_urlpath(std::string_view line) {
     return parse_url(line);
 }
 
-static std::optional<TripleView> parse_triple(std::string_view line, const std::string& mode) {
+// Locate a complete :local@domain: field before interpreting colons inside a URL.
+// Only a delimiter hint, not an address validator. Keep both sides of the field intact.
+static std::optional<TripleView> parse_email_boundary(std::string_view line, size_t begin) {
+    while (begin < line.size()) {
+        const auto at = line.find('@', begin);
+        if (at == line.npos) break;
+        const auto right = line.find(':', at + 1);
+        if (right == line.npos) break;
+        begin = right + 1;
+        const auto left = line.rfind(':', at);
+        if (left == line.npos || left == 0) continue;
+        const auto mailbox = trim_view(line.substr(left + 1, right - left - 1));
+        if (mailbox.front() == '@' || mailbox.back() == '@') continue;
+        const auto domain = line.substr(at + 1, right - at - 1);
+        if (domain.find('@') != domain.npos) continue;
+        // Ignore @ in an authority, path or query component such as /team/@name.
+        if (std::any_of(mailbox.begin(), mailbox.end(), [](unsigned char c) {
+            return c <= ' ' || c == '/' || c == '\\' || c == '?' || c == '#' || c == 0x7f;
+        })) continue;
+        auto a = trim_view(line.substr(0, left));
+        if (!a.empty()) return TripleView{a, mailbox, trim_view(line.substr(right + 1))};
+    }
+    return std::nullopt;
+}
+
+static std::optional<TripleView> parse_url_fields(std::string_view line) {
+    line = trim_view(line);
+    const auto first = line.find(':');
+    if (first == line.npos || first == 0) return std::nullopt;
+    const auto second = line.find(':', first + 1);
+    if (second == line.npos) return std::nullopt;
+    // With just two delimiters there is only one possible split, even if B starts with //.
+    const auto third = line.find(':', second + 1);
+    if (third == line.npos) return fields_at(line, first, second);
+    // Only a leading scheme belongs to A. A URL in C must not move either separator.
+    const bool scheme = line.substr(first).starts_with("://");
+    const size_t host_start = scheme ? first + 3 : line.starts_with("//") ? 2 : 0;
+    const bool bracketed = host_start < line.size() && line[host_start] == '[';
+    auto sep = scheme ? second : first;
+    auto next = scheme ? third : second;
+    if (bracketed) {
+        const auto close = line.find(']', host_start + 1);
+        if (close != line.npos) {
+            sep = line.find(':', close + 1);
+            if (sep == line.npos) return std::nullopt;
+            next = line.find(':', sep + 1);
+            if (next == line.npos) return std::nullopt;
+        }
+    }
+    const auto extra = next == second ? third : line.find(':', next + 1);
+    if (extra == line.npos) return fields_at(line, sep, next);
+
+    // Skip a port only when two field separators remain. A numeric B is legal.
+    const auto host = line.substr(host_start, sep - host_start);
+    bool has_path = host.find_first_of("/?#") != host.npos;
+    if (!has_path && sep + 1 < next && line[sep + 1] >= '0' && line[sep + 1] <= '9') {
+        const auto token = line.substr(sep + 1, next - sep - 1);
+        const auto digits = token.substr(0, token.find_first_of("/?#"));
+        unsigned port = 0;
+        const auto end = digits.data() + digits.size();
+        const auto parsed = std::from_chars(digits.data(), end, port);
+        const bool with_path = digits.size() != token.size();
+        const bool url_like = host_start || bracketed || with_path || host.find('.') != host.npos ||
+                              host == "localhost" || line.substr(next + 1, extra - next - 1).find('@') != line.npos;
+        if (url_like && digits.size() <= 5 && parsed.ec == std::errc{} && parsed.ptr == end && port <= 65535) {
+            sep = next;
+            next = extra;
+            has_path = with_path;
+        }
+    }
+    // A path/query can itself contain colons. With a plain host, do not let an
+    // address appearing later in C displace an already unambiguous B.
+    if (has_path) {
+        if (auto fields = parse_email_boundary(line, sep + 1)) return fields;
+    }
+    return fields_at(line, sep, next);
+}
+
+static std::optional<TripleView> parse_triple(std::string_view line, const std::string& mode, bool legacy = false) {
     if (mode == "simple") return parse_simple(line);
+    if (!legacy) return parse_url_fields(line);
     if (mode == "url") return parse_url(line);
     return parse_urlpath(line);
 }
@@ -777,7 +882,12 @@ private:
 
 class Writer {
 public:
-    explicit Writer(const Args& args) : args_(args), final_path_(args.output) {}
+    explicit Writer(const Args& args) : args_(args), final_path_(args.output) {
+        if (args.mode == Mode::Scan && args.columns != "abc" && args.columns != "full") {
+            selected_ = args.columns;
+            for (char& ch : selected_) ch = static_cast<char>(ch - 'a' + 'A');
+        }
+    }
     ~Writer() {
         if (!committed_ && !tmp_path_.empty()) {
             if (fp_.is_open()) fp_.close();
@@ -796,12 +906,18 @@ public:
         if (!fp_) return false;
         batch_.reserve(batch_bytes);
         if (args_.format == "csv") {
-            append({"\xEF\xBB\xBF", args_.columns == "full" ? "A,B,C,file,line,source_line,matches\n" : "A,B,C\n"});
+            append({"\xEF\xBB\xBF"});
+            if (selected_.empty()) append({args_.columns == "full" ? "A,B,C,file,line,source_line,matches\n" : "A,B,C\n"});
+            else write_selected("A", "B");
         }
         return true;
     }
 
     void write(const TripleView& t, std::string_view file, uint64_t line_no, std::string_view source_line, const std::string& matches) {
+        if (!selected_.empty()) {
+            write_selected(t.a, t.b);
+            return;
+        }
         if (args_.format == "csv") {
             csv_field(t.a);
             append({","});
@@ -818,15 +934,21 @@ public:
             }
             append({"\n"});
         } else if (args_.format == "jsonl") {
+            append({"{\"A\":"});
+            json_string(t.a);
+            append({",\"B\":"});
+            json_string(t.b);
+            append({",\"C\":"});
+            json_string(t.c);
             if (args_.columns == "full") {
-                append({"{\"A\":\"", json_escape(t.a), "\",\"B\":\"", json_escape(t.b),
-                        "\",\"C\":\"", json_escape(t.c), "\",\"file\":\"", json_escape(file),
-                        "\",\"line\":", std::to_string(line_no), ",\"source_line\":\"", json_escape(source_line),
-                        "\",\"matches\":\"", json_escape(matches), "\"}\n"});
-            } else {
-                append({"{\"A\":\"", json_escape(t.a), "\",\"B\":\"", json_escape(t.b),
-                        "\",\"C\":\"", json_escape(t.c), "\"}\n"});
+                append({",\"file\":"});
+                json_string(file);
+                append({",\"line\":", std::to_string(line_no), ",\"source_line\":"});
+                json_string(source_line);
+                append({",\"matches\":"});
+                json_string(matches);
             }
+            append({"}\n"});
         } else {
             // Both callers supply normalized fields, including whitespace and line endings.
             append({t.a, ":", t.b, ":", t.c, "\n"});
@@ -861,6 +983,38 @@ public:
 
 private:
     static constexpr size_t batch_bytes = 1U << 20;
+
+    void write_selected(std::string_view a, std::string_view b) {
+        const bool json = args_.format == "jsonl";
+        const bool csv = args_.format == "csv";
+        if (json) append({"{"});
+        for (size_t i = 0; i < selected_.size(); ++i) {
+            const auto value = selected_[i] == 'A' ? a : b;
+            if (i) append({csv || json ? "," : ":"});
+            if (csv) csv_field(value);
+            else if (json) {
+                append({"\"", std::string_view(selected_).substr(i, 1), "\":"});
+                json_string(value);
+            }
+            else append({value});
+        }
+        append({json ? "}\n" : "\n"});
+    }
+
+    void json_string(std::string_view value) {
+        // Common fields need no escaping. Append these views directly to the
+        // output buffer, and bound temporary storage even for a very long line.
+        append({"\""});
+        while (!value.empty()) {
+            auto part = value.substr(0, 64 * 1024);
+            if (std::any_of(part.begin(), part.end(), [](unsigned char c) {
+                    return c == '"' || c == '\\' || c < 0x20;
+                })) append({json_escape(part)});
+            else append({part});
+            value.remove_prefix(part.size());
+        }
+        append({"\""});
+    }
 
     void csv_field(std::string_view value) {
         const auto quote = std::find_if(value.begin(), value.end(), [](char ch) {
@@ -904,6 +1058,7 @@ private:
     const Args& args_;
     fs::path final_path_;
     fs::path tmp_path_;
+    std::string selected_;
     std::ofstream fp_;
     std::string batch_;
     uint64_t submitted_bytes_ = 0;
@@ -1041,7 +1196,7 @@ static InputFiles collect_files(const Args& args, Stats& stats, TaskProgress& pr
             while (it != end) {
                 const auto& path = it->path();
                 if (it->is_directory(ec)) {
-                    if (is_checkpoint_dir(path) || (!temp_key.empty() && normalized_path_key(path) == temp_key) ||
+                    if (skip_input_subdirectory(path) || (!temp_key.empty() && normalized_path_key(path) == temp_key) ||
                         wildcard_excluded(args.exclude_globs, path)) it.disable_recursion_pending();
                 } else if (it->is_regular_file(ec)) {
                     add(*it);
@@ -1121,14 +1276,12 @@ private:
         if (!(f == "any" || f == "a" || f == "b" || f == "c")) { if (err) *err = "field must be ANY/A/B/C"; return false; }
         std::string fmt = lower_ascii(args_.format);
         if (!(fmt == "csv" || fmt == "txt" || fmt == "jsonl")) { if (err) *err = "format must be csv/txt/jsonl"; return false; }
-        std::string cols = lower_ascii(args_.columns);
-        if (!(cols == "abc" || cols == "full")) { if (err) *err = "columns must be abc/full"; return false; }
         std::string pm = lower_ascii(args_.parse_mode);
         if (!(pm == "simple" || pm == "url" || pm == "urlpath")) { if (err) *err = "parse mode must be simple/url/urlpath"; return false; }
         args_.field = std::string(f.begin(), f.end());
         std::transform(args_.field.begin(), args_.field.end(), args_.field.begin(), [](unsigned char c){ return static_cast<char>(std::toupper(c)); });
         args_.format = fmt;
-        args_.columns = cols;
+        args_.columns = output_columns(Mode::Scan, args_.columns);
         args_.parse_mode = pm;
         return true;
     }
@@ -1157,6 +1310,7 @@ private:
             ++line_no;
         }
         progress_.done += pos - reported;
+        stats.lines_read.fetch_add(line_no - 1, std::memory_order_relaxed);
         stats.bytes_scanned.fetch_add(pos, std::memory_order_relaxed);
     }
 
@@ -1209,12 +1363,15 @@ private:
           << "  \"output\": \"" << json_escape(path_utf8(args_.output)) << "\",\n"
           << "  \"format\": \"" << args_.format << "\",\n"
           << "  \"field\": \"" << args_.field << "\",\n"
+          << "  \"columns\": \"" << args_.columns << "\",\n"
           << "  \"parse_mode\": \"" << args_.parse_mode << "\",\n"
           << "  \"threads\": " << args_.threads << ",\n"
           << "  \"files_matched_filters\": " << file_count << ",\n"
           << "  \"files_scanned\": " << stats.files_scanned.load() << ",\n"
           << "  \"bytes_scanned\": " << stats.bytes_scanned.load() << ",\n"
+          << "  \"lines_read\": " << stats.lines_read.load() << ",\n"
           << "  \"candidate_lines\": " << stats.candidate_lines.load() << ",\n"
+          << "  \"skipped_candidates\": " << stats.candidate_lines.load() - stats.parsed_triples.load() << ",\n"
           << "  \"parsed_triples\": " << stats.parsed_triples.load() << ",\n"
           << "  \"field_hits_before_dedupe\": " << stats.field_hits.load() << ",\n"
           << "  \"written_results\": " << stats.written.load() << ",\n"
@@ -1448,8 +1605,10 @@ public:
         if (args_.resume) {
             progress_.phase("校验断点");
             std::sort(files.begin(), files.end());
-            snapshot = input_snapshot(args_, files);
+            legacy_url_fields_ = legacy_url_checkpoint(temp_root_, args_.parse_mode);
+            snapshot = input_snapshot(args_, files, legacy_url_fields_);
             next_id_ = restore_checkpoint(temp_root_, snapshot, files, cursors, chunks_);
+            if (legacy_url_fields_) progress_.phase("沿用旧断点的 URL 解析规则");
             if (next_id_)
                 progress_.resumed(chunks_.size());
         }
@@ -1533,7 +1692,7 @@ public:
         progress_.written = written;
         progress_.output_bytes = writer.output_size();
         progress_.phase("校验输入并提交输出");
-        if (args_.resume && snapshot != input_snapshot(args_, files))
+        if (args_.resume && snapshot != input_snapshot(args_, files, legacy_url_fields_))
             throw std::runtime_error("Input files changed during dedupe; output was not published.");
         if (!writer.close_and_commit(error_message)) return false;
         progress_.published();
@@ -1660,7 +1819,7 @@ private:
             const size_t consumed = line.size() + ending;
             ++cursor.line;
             ++cursor.lines;
-            if (auto parsed = parse_triple(line, args_.parse_mode)) {
+            if (auto parsed = parse_triple(line, args_.parse_mode, legacy_url_fields_)) {
                 auto fields = normalize_triple_for_output(*parsed);
                 if (!fields.a.empty() && !fields.b.empty()) {
                     if (rows.size() == rows.capacity()) rows.reserve(rows.empty() ? 1 : rows.size() * 2);
@@ -1821,6 +1980,7 @@ private:
           << "  \"parse_mode\": \"" << args_.parse_mode << "\",\n"
           << "  \"threads\": " << args_.threads << ",\n"
           << "  \"chunk_memory_bytes\": " << args_.dedupe_chunk_bytes << ",\n"
+          << "  \"legacy_url_fields\": " << (legacy_url_fields_ ? "true" : "false") << ",\n"
           << "  \"merge_fan_in\": " << args_.merge_fan_in << ",\n"
           << "  \"final_chunks\": " << final_chunks << ",\n"
           << "  \"merge_passes\": " << merge_passes << ",\n"
@@ -1841,6 +2001,7 @@ private:
     Args args_;
     fs::path temp_root_;
     CheckpointDir checkpoint_;
+    bool legacy_url_fields_ = false;
     TaskProgress& progress_;
     std::map<uint64_t, SortedChunk> chunks_;
     std::mutex chunk_mutex_;
@@ -1911,7 +2072,8 @@ static int run_cli_task(Args args, std::string setup_error = {}) {
     }
     if (args.quiet) return 0;
     if (args.mode == Mode::Split) {
-        std::cout << "TXT 分割完成，共 " << result.stats.parts << " 份，超长行 " << result.stats.oversized_lines
+        std::cout << "TXT 分割完成，处理 " << result.stats.files_scanned << " 个文件，共 "
+                  << result.stats.parts << " 份，超长行 " << result.stats.oversized_lines
                   << " 条，写入 " << result.stats.output_bytes << " 字节";
     } else {
         std::cout << (args.mode == Mode::Dedupe ? "独立去重完成" : "检索完成")
@@ -1919,6 +2081,10 @@ static int run_cli_task(Args args, std::string setup_error = {}) {
                   << " matched=" << result.stats.field_hits << " dup=" << result.stats.duplicates;
         if (args.mode == Mode::Dedupe)
             std::cout << " 跳过 " << result.stats.candidate_lines.load() - result.stats.parsed_triples.load() << " 行";
+        else
+            std::cout << " 读取 " << result.stats.lines_read << " 行，候选 " << result.stats.candidate_lines
+                      << " 行，候选解析失败 " << result.stats.candidate_lines.load() - result.stats.parsed_triples.load()
+                      << " 行，输出列 " << args.columns;
     }
     std::cout << " elapsed=" << elapsed_text(result.elapsed) << "\noutput=" << display_path(args.output) << '\n';
     if (!result.summary_path.empty()) std::cout << "汇总日志: " << result.summary_path << '\n';
@@ -1940,11 +2106,14 @@ static void print_help() {
   rgs dedupe -p DATA -o deduped.txt --format txt --glob "*.txt"
   rgs split -p deduped.txt --size 500M --output-dir ./parts
 
-TXT 分割 / Split a text file at line boundaries:
+TXT 分割 / Split a file or a directory of TXT files at line boundaries:
   rgs split -p input.txt --size 1G -o ./parts --prefix data
+  rgs split -p ./data --size 500M --output-dir ./parts
   -s, --size SIZE             每份上限，默认 1G。支持 B、K、M、G、T，纯数字按字节
       --prefix NAME           文件名前缀，默认取源文件主名，如 data.part000001.txt
-  -o, --output DIR            分割输出目录，默认源文件旁的 <主名>_split
+  -o, --output DIR            分割输出目录，默认输入旁的 <主名或目录名>_split
+      --no-recursive          目录模式只处理当前层，默认包含子目录
+  目录中只处理 .txt，每个文件单独编号，保留子目录。指定前缀时使用 前缀_原名.part000001.txt。
   按原顺序保留完整行，超长单行独占一份。已有同名前缀的分片时会提示更换目录或前缀。
 
 独立目录去重 / Standalone directory de-duplication:
@@ -1966,8 +2135,10 @@ TXT 分割 / Split a text file at line boundaries:
       --output-dir DIR        所有任务通用，自动创建输出目录。检索或去重可另用 -o 指定文件名
       --field ANY|A|B|C       检索字段，默认 B
       --format csv|txt|jsonl  检索默认 csv，去重默认 txt，已知扩展名随格式调整
-      --columns abc|full      CSV、JSONL 的 full 另写 file,line,source_line,matches
-      --parse urlpath|url|simple  urlpath 默认，simple 最快但 A 不能含 ':'
+      --columns COLUMNS       检索可选 a/b/ab/abc/full，独立去重可选 abc/full
+                              默认 abc。CSV、JSONL 的 full 另写 file,line,source_line,matches
+                              检索字段与输出列独立，去重始终按完整 A、B、C 判断
+      --parse urlpath|url|simple  默认 urlpath。前两种识别网址、端口和邮箱边界，simple 按前两个冒号拆分
       --regex                 使用正则；固定字符串最快
       --ignore-case           ASCII 忽略大小写
       --no-dedupe             不按 A/B/C 去重
@@ -2039,6 +2210,7 @@ static void parse_args(int argc, char** argv, Args& args) {
         else if (a == "--no-summary") { args.summary.clear(); args.no_summary = true; }
         else if (split && (a == "--size" || a == "-s" || a == "--part-size")) args.split_size = need();
         else if (split && a == "--prefix") args.split_prefix = native_path(need());
+        else if (split && a == "--no-recursive") args.split_recursive = false;
         else if (split && !a.starts_with("-")) args.paths.push_back(native_path(a));
         else if (split) throw std::invalid_argument("Unknown split option: " + a);
         else if (a == "--format") args.format = need();
@@ -2118,13 +2290,17 @@ static void prompt_result_file(Args& args) {
         args.format = lower_ascii(prompt_line("输出格式 csv/txt/jsonl，扩展名随格式调整", format));
     } else {
         args.output_dir = destination;
-        auto name = wizard_path(prompt_line("输出文件名，或只填格式 csv/txt/jsonl 使用默认文件名", fallback));
+        auto name = args.mode == Mode::Scan
+            ? wizard_path(prompt_line("输出文件名，留空按输出列命名，也可只填 csv/txt/jsonl"))
+            : wizard_path(prompt_line("输出文件名，或只填格式 csv/txt/jsonl 使用默认文件名", fallback));
         auto fmt = lower_ascii(name);
         if (fmt == "csv" || fmt == "txt" || fmt == "jsonl") args.format = fmt;
         else args.output = name;
     }
-    args.columns = lower_ascii(prompt_line("输出列 abc/full，完整列请用 CSV 或 JSONL", "abc"));
-    args.parse_mode = lower_ascii(prompt_line("解析模式 urlpath/url/simple", "urlpath"));
+    args.columns = prompt_line(args.mode == Mode::Scan
+        ? "输出列 a/b/ab/abc/full，完整列请用 CSV 或 JSONL"
+        : "输出列 abc/full，完整列请用 CSV 或 JSONL", "abc");
+    args.parse_mode = lower_ascii(prompt_line("解析模式 urlpath/url/simple，网址和端口建议用 urlpath", "urlpath"));
 }
 
 static void prompt_scan(Args& args) {
@@ -2172,14 +2348,20 @@ static void prompt_dedupe(Args& args) {
 static void prompt_split(Args& args) {
     std::cout << "\n=== rgs-native TXT 按行分割 ===\n"
               << "按原顺序保留每一行和换行符。超过大小上限的单行会独占一份。\n";
-    const auto input = wizard_path(prompt_line("输入 TXT 文件，可拖入文件"));
-    if (input.empty()) throw std::invalid_argument("请选择一个输入文件。");
+    const auto input = wizard_path(prompt_line("输入 TXT 文件或目录，可直接拖入"));
+    if (input.empty()) throw std::invalid_argument("请选择一个 TXT 文件或目录。");
     args.paths = {input};
     args.split_size = prompt_line("每份大小，例如 500M、1.5G，纯数字按字节", "1G");
     const fs::path source(input);
-    const auto folder = source.parent_path() / (source.stem().string() + "_split");
+    const bool directory = fs::is_directory(source);
+    const auto folder = default_split_dir(source, directory);
     args.output_dir = wizard_path(prompt_line("输出目录，可自动创建", path_utf8(folder)));
-    args.split_prefix = wizard_path(prompt_line("分片文件名前缀，留空使用 " + path_utf8(source.stem()) + "，自动添加 .part000001.txt"));
+    if (directory) {
+        args.split_prefix = wizard_path(prompt_line("统一前缀，可留空。每个 TXT 按 前缀_原名.part000001.txt 独立编号"));
+        args.split_recursive = prompt_bool("包含子目录并保留目录层级", true);
+    } else {
+        args.split_prefix = wizard_path(prompt_line("分片文件名前缀，留空使用 " + path_utf8(source.stem()) + "，自动添加 .part000001.txt"));
+    }
 }
 
 static int run_interactive(Mode mode) {
@@ -2320,6 +2502,7 @@ static void args_from_form(const std::unordered_map<std::string, std::string>& f
         a.paths = {wizard_path(get("paths"))};
         a.split_prefix = wizard_path(get("prefix"));
         a.split_size = get("size", "1G");
+        a.split_recursive = !f.contains("no_recursive");
         return;
     }
     a.paths = split_list(get("paths"), ';');
@@ -2385,13 +2568,18 @@ static void run_gui_task(socket_t client, const std::unordered_map<std::string, 
         } else {
             message << "输出位置  " << display_path(args.output) << "\n";
             if (args.mode == Mode::Split)
-                message << "分片数量  " << stats.parts << "    超长行  " << stats.oversized_lines << "\n";
+                message << "处理文件  " << stats.files_scanned << "    分片数量  " << stats.parts
+                        << "    超长行  " << stats.oversized_lines << "\n";
             else
                 message << "扫描文件  " << stats.files_scanned << "    写出  " << stats.written
                         << " 行    去除重复  " << stats.duplicates << " 行\n";
             if (args.mode == Mode::Dedupe)
                 message << "读取行数  " << stats.candidate_lines << "    跳过空行或无效行  "
                         << stats.candidate_lines.load() - stats.parsed_triples.load() << "\n";
+            else if (args.mode == Mode::Scan)
+                message << "读取行数  " << stats.lines_read << "    候选行  " << stats.candidate_lines
+                        << "    候选解析失败  " << stats.candidate_lines.load() - stats.parsed_triples.load()
+                        << "    输出列  " << args.columns << "\n";
             message << "写入字节  " << stats.output_bytes << "    耗时  " << elapsed_text(result.elapsed);
         }
         message << "\n任务日志  " << (result.log_path.empty() ? "写入失败" : result.log_path)
@@ -2450,6 +2638,12 @@ static void process_request(socket_t client) {
     if (body.size() < content_length) return;
     if (starts_with(first_line, "GET / ") || starts_with(first_line, "GET /HTTP")) {
         http_response(client, gui_home_html());
+    } else if (starts_with(first_line, "POST /split-info ")) {
+        const fs::path source = wizard_path(parse_form(body).at("source"));
+        const bool directory = fs::is_directory(source);
+        const auto output = default_split_dir(source, directory);
+        http_response(client, std::string("{\"directory\":") + (directory ? "true" : "false") +
+                      ",\"output\":\"" + json_escape(display_path(output)) + "\"}", "application/json; charset=utf-8");
     } else if (starts_with(first_line, "POST /run ")) {
         run_gui_task(client, parse_form(body));
     } else {
@@ -2547,6 +2741,10 @@ static int self_test() {
     }
     struct Case { std::string line; std::string a,b,c; std::string mode; };
     std::vector<Case> cases = {
+        {"example.test:8080:station:time:12", "example.test:8080", "station", "time:12", "urlpath"},
+        {"example.test:8080:station:time:12", "example.test", "8080", "station:time:12", "simple"},
+        {"example.test://sensor:reading", "example.test", "//sensor", "reading", "urlpath"},
+        {"https://[::1]:8888/a:b:reports@example.test:12:30", "https://[::1]:8888/a:b", "reports@example.test", "12:30", "url"},
         {"https://example.test/path:user1:pass1", "https://example.test/path", "user1", "pass1", "urlpath"},
         {"https://example.test/path/:user2:pa:ss:2", "https://example.test/path/", "user2", "pa:ss:2", "urlpath"},
         {"https://example.test:8443/path:user3:pass3", "https://example.test:8443/path", "user3", "pass3", "urlpath"},

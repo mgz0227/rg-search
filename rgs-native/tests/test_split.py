@@ -79,6 +79,70 @@ def exercise(binary, root):
     assert not (root / "invalid").exists()
     assert source.read_bytes() == b"A\nB\nC\n"
 
+    # A directory is one task. Parts restart at one for each file, including
+    # same-named files in different folders. No trailing newline is synthesized.
+    tree = root / "按月 数据.v2"
+    (tree / "下级").mkdir(parents=True)
+    first, second = tree / "读数.txt", tree / "下级" / "读数.TXT"
+    first.write_bytes(b"A:1:a\r\nB:2:b")
+    second.write_bytes(b"C:3:c\nD:4:d\nlong:line:value\n")
+    (tree / "空文件.txt").touch()
+    (tree / "忽略.csv").write_bytes(b"not an input\n")
+    # A link to another folder must not pull unrelated TXT files into this job.
+    external = root / "external"
+    external.mkdir()
+    (external / "outside.txt").write_bytes(b"unrelated\n")
+    if sys.platform != "win32":
+        (tree / "link").symlink_to(external, target_is_directory=True)
+    staging = tree / ".rgs-split.tmp.123.456"
+    staging.mkdir()
+    (staging / "partial.txt").write_bytes(b"partial")
+    nested = tree / "分片"
+    nested.mkdir()
+    existing = nested / "旧文件.txt"
+    existing.write_bytes(b"preserve this\n")
+    report = root / "directory.json"
+    run(["split", "-p", tree, "--size", "7B", "--output-dir", nested,
+         "--summary", report, "--quiet"])
+    assert existing.read_bytes() == b"preserve this\n"
+    assert sorted(p.relative_to(nested).as_posix() for p in nested.rglob("*.txt")) == sorted([
+        "读数.part000001.txt", "读数.part000002.txt", "旧文件.txt",
+        "下级/读数.part000001.txt", "下级/读数.part000002.txt", "下级/读数.part000003.txt"])
+    for path in [first, second]:
+        files = sorted((nested / path.parent.relative_to(tree)).glob("读数.part*.txt"))
+        assert [p.read_bytes() for p in files] == path.read_bytes().splitlines(keepends=True)
+    stats = json.loads(report.read_bytes())
+    total = first.stat().st_size + second.stat().st_size
+    assert stats["files_scanned"] == 3 and stats["bytes_written"] == total
+    assert stats["parts"] == 5 and stats["oversized_lines"] == 1
+    assert sorted(item["parts"] for item in stats["files"]) == [0, 2, 3]
+    assert "files=3" in log.read_text(encoding="utf-8").splitlines()[-1]
+    assert not list(nested.rglob(".rgs-split.tmp.*"))
+
+    run(["--menu"], answers=f'4\n"{tree}/"\n1M\n\n月报\nn\n'.encode())
+    default_tree = root / "按月 数据.v2_split"
+    assert [p.name for p in default_tree.iterdir()] == ["月报_读数.part000001.txt"]
+    assert (default_tree / "月报_读数.part000001.txt").read_bytes() == first.read_bytes()
+    top = root / "top"
+    run(["split", tree, "--no-recursive", "-o", top])
+    assert [p.name for p in top.iterdir()] == ["读数.part000001.txt"]
+
+    # A collision in a later subdirectory must leave the entire set untouched.
+    other = root / "other"
+    (other / "下级").mkdir(parents=True)
+    kept = other / "下级" / "读数.part000099.txt"
+    kept.write_bytes(b"old")
+    run(["split", tree, "-o", other], success=False)
+    assert kept.read_bytes() == b"old" and list(other.rglob("*.txt")) == [kept]
+    run(["split", tree, "-o", tree], success=False)
+    run(["split", tree, "-o", "invalid", "--summary", second], success=False)
+    assert second.read_bytes() == b"C:3:c\nD:4:d\nlong:line:value\n"
+    no_txt = root / "none"
+    no_txt.mkdir()
+    (no_txt / "other.log").write_text("ignore", encoding="utf-8")
+    run(["split", no_txt, "-o", "invalid"], success=False)
+    assert not (root / "invalid").exists()
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:

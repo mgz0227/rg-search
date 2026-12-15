@@ -73,11 +73,12 @@ pre{margin:8px 0 0}
   </div>
   <div data-for="split" hidden>
     <label>每份大小<input name="size" value="1G" required></label>
-    <p class="note">可填 500M、1.5G 或字节数。按原顺序保留完整的行，超出上限的单行单独保存。</p>
+    <label id="topOnly"><input type="checkbox" name="no_recursive">只处理当前目录，跳过子目录</label>
+    <p class="note">可填 500M、1.5G 或字节数。每个 TXT 独立分割，按原顺序保留完整行，超长单行单独保存。</p>
   </div>
   <details data-for="scan dedupe"><summary>更多设置</summary>
     <div class="row">
-      <label>解析模式<select name="parse"><option>urlpath</option><option>url</option><option>simple</option></select></label>
+      <label>解析模式<select name="parse"><option value="urlpath">urlpath · 网址和端口</option><option value="url">url · 兼容选项</option><option value="simple">simple · 前两个冒号</option></select></label>
       <label>文件筛选<input name="glob" value="*.txt"></label>
       <label>线程数<input name="threads" type="number" min="0" value="0"><small id="threadsHint"></small></label>
       <label>最多输出条数<input name="limit" type="number" min="0" value="0"><small>0 表示不限</small></label>
@@ -91,10 +92,16 @@ pre{margin:8px 0 0}
     <label>文件名<input name="output" placeholder="rg_abc_results.csv"></label>
     <div class="row">
       <label>文件格式<select name="format"><option value="">自动识别</option><option value="csv">CSV</option><option value="txt">TXT</option><option value="jsonl">JSONL</option></select></label>
-      <label>输出列<select name="columns"><option value="abc">A、B、C</option><option value="full">完整列</option></select></label>
+      <label>输出列<select name="columns">
+        <option value="abc">A、B、C</option>
+        <option value="ab" data-scan>A、B</option>
+        <option value="a" data-scan>仅 A</option>
+        <option value="b" data-scan>仅 B</option>
+        <option value="full">完整列及来源</option>
+      </select></label>
     </div>
   </div>
-  <label data-for="split" hidden>文件名前缀<input name="prefix" placeholder="默认使用源文件名"></label>
+  <label data-for="split" hidden>文件名前缀<input name="prefix" placeholder="留空使用各自的原文件名"></label>
   <div class="preview"><small id="previewLabel">输出预览</small><output id="preview"></output></div>
   <p class="note" id="formatHint"></p>
 </section>
@@ -116,28 +123,62 @@ const join = (dir, name) => dir.replace(/[\\/]+$/, '') + separator + name;
 const names = {scan:'检索', dedupe:'去重', split:'分割'};
 const settings = {};
 const sharedFields = ['paths', 'output_dir', 'output', 'format', 'columns', 'parse', 'glob', 'threads', 'limit'];
+let splitInfo;
+fields.paths.onchange = async () => {
+    const source = clean(fields.paths.value);
+    if (fields.task.value !== 'split' || !source) return;
+    try {
+        const response = await fetch('/split-info', {method:'POST', body:new URLSearchParams({source})});
+        const info = await response.json();
+        if (fields.task.value === 'split' && source === clean(fields.paths.value)) {
+            splitInfo = {source, ...info};
+            preview();
+        }
+    } catch { /* Keep the example visible while the path cannot be resolved. */ }
+};
 function preview() {
     const task = fields.task.value;
     const dir = clean(fields.output_dir.value);
     let path;
     if (task === 'split') {
         const source = clean(fields.paths.value);
-        const file = source.split(/[\\/]/).pop() || '源文件.txt';
+        const info = splitInfo?.source === source ? splitInfo : null;
+        const directory = info?.directory ?? (source !== '' && !/\.txt$/i.test(source));
+        const input = source.replace(/[\\/]+$/, '');
+        const file = input.split(/[\\/]/).pop() || '源文件.txt';
         const stem = file.replace(/(.+)\.[^.]+$/, '$1');
-        const parent = source.slice(0, -file.length) || currentDir;
-        const prefix = clean(fields.prefix.value).replace(/(.+)\.txt$/i, '$1') || stem;
-        path = join(dir || join(parent, stem + '_split'), prefix + '.part000001.txt');
-        byId('formatHint').textContent = '按序号生成 TXT。已有同名前缀的分片时，请更换目录或前缀。';
+        const parent = input.slice(0, -file.length) || currentDir;
+        const prefix = clean(fields.prefix.value).replace(/(.+)\.txt$/i, '$1');
+        const name = directory ? (prefix ? prefix + '_' : '') + '原文件名' : prefix || stem;
+        const output = dir || info?.output || join(parent, (directory ? file : stem) + '_split');
+        path = join(output, name + '.part000001.txt');
+        byId('topOnly').hidden = !!source && !directory;
+        byId('previewLabel').textContent = directory ? '目录分片示例' : '首个分片示例';
+        byId('formatHint').textContent = directory ?
+            (fields.no_recursive.checked ? '只处理当前层的 TXT。' : '包含子目录中的 TXT，保留目录层级。') +
+            '每个文件从 1 开始编号，跳过输出目录。' :
+            '按序号生成 TXT。已有同名前缀的分片时，请更换目录或前缀。';
     } else {
-        const name = clean(fields.output.value) || fields.output.placeholder;
-        const ext = name.match(/\.(csv|jsonl|txt)$/i);
+        const custom = clean(fields.output.value);
+        const ext = custom.match(/\.(csv|jsonl|txt)$/i);
         const fmt = fields.format.value || (ext ? ext[1].toLowerCase() : task === 'scan' ? 'csv' : 'txt');
-        let filename = name;
-        if (ext && ext[1].toLowerCase() !== fmt) filename = name.slice(0, -ext[0].length) + '.' + fmt;
-        if (!/\.[^./\\]+$/.test(name)) filename += '.' + fmt;
+        const full = fields.columns.querySelector('[value="full"]');
+        full.disabled = fmt === 'txt';
+        if (full.disabled && fields.columns.value === 'full') fields.columns.value = 'abc';
+        const cols = fields.columns.value === 'full' ? 'abc' : fields.columns.value;
+        const fallback = task === 'scan' ? 'rg_' + cols + '_results.' + fmt : 'rg_abc_deduped.' + fmt;
+        fields.output.placeholder = fallback;
+        let filename = custom || fallback;
+        if (ext && ext[1].toLowerCase() !== fmt) filename = custom.slice(0, -ext[0].length) + '.' + fmt;
+        if (!/\.[^./\\]+$/.test(filename)) filename += '.' + fmt;
         path = !dir && /[\\/]/.test(filename) ? filename : join(dir || currentDir, filename);
-        fields.columns.disabled = fmt === 'txt';
-        byId('formatHint').textContent = {txt:'每行写入 A:B:C，保留三列。', csv:'UTF-8 CSV，含表头和 BOM，可用 Excel 打开。',jsonl:'每行写入一个 JSON 对象。'}[fmt];
+        fields.columns.disabled = task === 'dedupe' && fmt === 'txt';
+        const names = cols.toUpperCase().split('');
+        const hint = {txt:'每行写入 ' + names.join(':') + '。', csv:'UTF-8 CSV，含表头和 BOM。',jsonl:'每行写入一个 JSON 对象。'}[fmt];
+        if (task === 'scan' && cols !== 'abc' && !fields.no_dedupe.checked)
+            byId('formatHint').textContent = hint + (fmt === 'txt' ? '' : '仅输出 ' + names.join('、') + '。') +
+                '去重仍按 A、B、C 判断。';
+        else byId('formatHint').textContent = hint;
     }
     byId('preview').textContent = path;
 }
@@ -157,10 +198,12 @@ function choose(task) {
         for (const input of group.querySelectorAll('input,select')) input.disabled = group.hidden;
     }
     const split = task === 'split';
-    byId('pathsLabel').textContent = split ? '输入 TXT 文件' : '文件或目录';
-    fields.paths.placeholder = split ? '填写一个 TXT 文件的完整路径' : '使用分号分隔多条路径';
-    fields.output_dir.placeholder = split ? '默认保存到源文件旁的同名 _split 目录' : '留空使用当前工作目录';
-    fields.output.placeholder = task === 'scan' ? 'rg_abc_results.csv' : 'rg_abc_deduped.txt';
+    byId('pathsLabel').textContent = split ? '输入 TXT 文件或目录' : '文件或目录';
+    fields.paths.placeholder = split ? '填写一个文件或目录的路径' : '使用分号分隔多条路径';
+    fields.output_dir.placeholder = split ? '默认保存在输入旁的同名 _split 目录' : '留空使用当前工作目录';
+    for (const option of fields.columns.querySelectorAll('[data-scan]')) {
+        option.hidden = option.disabled = task !== 'scan';
+    }
     byId('threadsHint').textContent = task === 'scan' ? '0 使用 CPU 核数' : '0 使用单线程';
     byId('run').textContent = '开始' + names[task];
     byId('previewLabel').textContent = split ? '首个分片示例' : '输出预览';
@@ -168,7 +211,10 @@ function choose(task) {
     preview();
 }
 for (const tab of modes) tab.onclick = () => choose(tab.dataset.task);
-form.oninput = preview;
+form.oninput = () => {
+    byId('result').hidden = true;
+    preview();
+};
 choose('scan');
 form.onsubmit = async event => {
     event.preventDefault();

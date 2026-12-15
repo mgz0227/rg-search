@@ -12,6 +12,57 @@ import tempfile
 import time
 
 
+def exercise_url_fields(binary, root):
+    """Check actual column boundaries, since a wrong split can round-trip as identical TXT."""
+    exe = Path(shutil.copy2(binary, root))
+    source = root / "events.txt"
+    address = "reports+daily@example.test"
+    urls = [
+        "example.test", "example.test:8080", "www.example.test:9000/a:b?time=12:34",
+        "http://example.test", "https://example.test:443", "https://example.test:8443/path",
+        r"https\://example.test:8443/a:b", r"http\://example.test:80",
+        "https://[2001:db8::1]:9000/metrics", "[2001:db8::2]:7000",
+        "127.0.0.1:8888", "localhost:8080", "//example.test:443/a",
+        "https://example.test/@archive/month:part?day=10:00#time:30",
+        "https://example.test/path?to=https://other.test:8040/x:y",
+        "https://example.test/p?q=copy@example.test:8080", "https://例子.测试:443/报表:一月",
+    ]
+    rows = [(url, address, "time:10:20") for url in urls]
+    rows += [
+        ("example.test:8080", address, "time:10:21"),
+        ("example.test:8080", "通知@例子.测试", "time:10:20"),
+        ("https://example.test/path", address, "ref:https://other.test:9090/a:b"),
+        ("https://example.test/", address, "cc:notes@example.test:12"),
+        ("example.test:8080/metrics", "sensor", "time:10:22"),
+        ("example.test:8080", "sensor", "time:10:22"),
+        ("[2001:db8::10]:9443", "sensor", "time:10:22"),
+        ("https://[2001:db8::10]:9443", "sensor", "time:10:22"),
+        ("station", "sensor", "ref:https://other.test:9090/a:b"),
+        ("station", "sensor", "cc@example.test:12"),
+        ("station", "23", "time:10:22"),
+        ("example.test", "//sensor", "reading"),
+        ("example.test", "23", "reading"),
+        ("example.test", "65536", "time:10:22"),
+        ("station", "sensor", "time:10:22"),
+    ]
+    source.write_bytes("\r\n".join(":".join(row) for row in rows + rows[:4]).encode())
+    for parse in ("urlpath", "url"):
+        dest = root / (parse + ".jsonl")
+        cmd = [exe, "dedupe", "-p", source, "-o", dest, "--parse", parse, "--resume", "--quiet"]
+        subprocess.run(cmd, cwd=root, timeout=30, check=True)
+        records = [json.loads(row) for row in dest.read_bytes().splitlines()]
+        actual = [(row["A"], row["B"], row["C"]) for row in records]
+        assert actual == sorted(rows), (parse, set(rows) - set(actual), set(actual) - set(rows))
+        for field, keyword in (("A", ":8080"), ("B", "reports+daily"), ("C", "time:10:22")):
+            cmd = [exe, "scan", "-p", source, "-o", dest, "--parse", parse, "--quiet",
+                   "--field", field, "-k", keyword]
+            subprocess.run(cmd, cwd=root, timeout=30, check=True)
+            records = [json.loads(row) for row in dest.read_bytes().splitlines()]
+            actual = [(row["A"], row["B"], row["C"]) for row in records]
+            expected = [row for row in rows if keyword in row["ABC".index(field)]]
+            assert actual == expected, (parse, field, actual)
+
+
 def exercise_line_boundaries(binary, root):
     """Fields, source text and line number must come from one physical line."""
     app = root / "app"
@@ -217,6 +268,8 @@ def exercise_resume(binary, root):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        exercise_url_fields(Path(sys.argv[1]).resolve(), Path(temp))
     with tempfile.TemporaryDirectory() as temp:
         exercise_line_boundaries(Path(sys.argv[1]).resolve(), Path(temp))
     with tempfile.TemporaryDirectory() as temp:

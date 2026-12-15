@@ -16,7 +16,7 @@ https://example.com/login:user:pass
 https://example.com:8443/path:user:pa:ss
 ```
 
-The `A` field may be a URL. The parser understands `https://` and common URL ports; the `C` field may contain additional colons.
+The `A` field can contain a host, scheme, port and path. `B` can hold an email address or ordinary text. `C` may contain more colons. Each line is parsed independently.
 
 > Use this tool only on local files and data you are authorized to review. Do not use it for unauthorized data collection, account access, or credential misuse.
 
@@ -43,7 +43,7 @@ The `A` field may be a URL. The parser understands `https://` and common URL por
 
 ## Build
 
-Run `rgs --version` to see the build version. Release builds use the Git tag (for example, `v5.8.0`). Direct source builds default to `dev`.
+Run `rgs --version` to see the build version. Release builds use the Git tag (for example, `v5.9.0`). Direct source builds default to `dev`.
 
 ### Linux / macOS
 
@@ -137,18 +137,34 @@ All three tasks create the directory specified by `--output-dir`. The wizard acc
 
 The default names are `rg_abc_results.csv` for search and `rg_abc_deduped.txt` for de-duplication. In the wizard, enter just `csv`, `txt` or `jsonl` to keep the default stem. On the CLI, use `-o` for a full path or combine `--output-dir` with `-o` and a filename.
 
-The tool infers the format from `.csv`, `.txt` or `.jsonl`. It adds an extension to new extensionless names and adjusts known extensions to match an explicit `--format`. If this adjustment would overwrite an existing file, enter that filename explicitly. Existing checkpoints retain their recorded paths. Choose CSV or JSONL for full metadata. TXT writes one `A:B:C` record per line.
+The tool infers the format from `.csv`, `.txt` or `.jsonl`. It adds an extension to new extensionless names and adjusts known extensions to match an explicit `--format`. If this adjustment would overwrite an existing file, enter that filename explicitly. Existing checkpoints retain their recorded paths. Choose CSV or JSONL for full metadata. TXT joins the selected columns with colons and writes one record per line.
+
+### Search output columns
+
+`--field` selects where to search. `--columns` controls the output. The CLI, wizard and browser support `a`, `b`, `ab`, `abc` (default) and `full`. The CLI also accepts `A,B` for `ab`. Standalone de-duplication supports `abc` and `full`.
+
+```bash
+./rgs scan -p ./readings -k station --field B --columns ab --format txt --output-dir ./results
+```
+
+This produces `results/rg_ab_results.txt` with `A:B` on each line. CSV has the header `A,B`. Each JSONL object contains only A and B. De-duplication still compares all three fields, so two rows differing only in C both remain in the output.
+
+Search summaries report all lines read in `lines_read`, the number passed to the parser in `candidate_lines` and failed parses in `skipped_candidates`. Fixed keywords filter candidates before parsing. Regex searches parse every line read.
 
 ## Standalone TXT splitting
 
-Choose menu option `4`, run `./rgs split` for the wizard or select the TXT tab in the GUI. Select the completed TXT file after de-duplication. Splitting reads the original without parsing, sorting or removing records.
+Choose menu option `4`, run `./rgs split` for the wizard or select the TXT tab in the GUI. Select a single TXT file or a directory of TXT files after de-duplication. Splitting reads the originals without parsing, sorting or removing records.
 
 ```bash
 ./rgs split -p ./readings.txt --size 1.5G --output-dir ./parts --prefix readings
+./rgs split -p ./reports --size 500M --output-dir ./parts
+./rgs split -p ./reports --no-recursive --size 500M --prefix monthly
 ```
 
 - `--size` defaults to `1G`. Bare numbers mean bytes. `K`, `M`, `G` and `T` are powers of 1024. Forms such as `512MB` and `64MiB` also work.
 - The default directory is `readings_split` alongside the input. Files are named `readings.part000001.txt`, `readings.part000002.txt` and so on. Existing parts with the same prefix stop the job. An empty input produces zero parts.
+- Directory mode includes `.txt` files at any depth, ignoring case in the extension. Use `--no-recursive` for the top level only. The default output is a sibling directory such as `reports_split`. The input and output directories must differ. Traversal skips the selected output subtree, symbolic links, Windows junctions and temporary work directories.
+- Each file retains its relative directory and starts at `part000001`. For example, `reports/January/notes.txt` produces `parts/January/notes.part000001.txt`. With `--prefix monthly` the name becomes `monthly_notes.part000001.txt`. A name conflict stops the batch before writing any parts. The `files` array in the optional JSON summary records each source, destination, byte count, part count and number of oversized lines.
 - Each part holds as many complete lines as fit. A single oversized line gets its own part and counts toward `oversized_lines`. The tool preserves blank lines, ordering, LF, CRLF, lone CR and an unterminated final line.
 - UTF-8 and BOM-marked UTF-16/32 inputs retain their original bytes, including the original BOM position. Concatenating the parts in filename order in binary mode restores the original.
 - Parts are staged under `.rgs-split.tmp.*` in the output directory until input size and modification time have been checked. Forced termination may leave staging files or partial results. Splitting has no resume mode. Confirm the old process has stopped and retry in an empty directory.
@@ -237,7 +253,7 @@ For URL-based A fields, keep the default parser:
 
 ### Full metadata columns
 
-Default `--columns abc` is fastest. Use full columns only when you need source information:
+The default `--columns abc` writes the three fields. Choose full columns to include source information.
 
 ```bash
 ./rgs scan -p ./data -k alice --field B -o full.csv --columns full --keep-matches --glob "*.txt"
@@ -295,12 +311,13 @@ Per-task JSON is optional. Use `--summary` to choose its path.
 | `--keyword-file` | one keyword per line |
 | `--output-dir DIR` | create and use this directory for any of the three tasks |
 | `-o, --output` | file name or path for search and de-duplication, directory for split |
-| `split` | split a single TXT file |
+| `split` | split a single TXT file or all TXT files in a directory |
+| `--no-recursive` | split only the top level of a directory |
 | `-s, --size` | target part size, default `1G` |
 | `--prefix` | part filename prefix, defaults to the input stem |
 | `--field ANY/A/B/C` | field to search, default `B` |
 | `--format csv/txt/jsonl` | default `csv` for search, `txt` for de-duplication |
-| `--columns abc/full` | `abc` is fastest; `full` includes metadata |
+| `--columns` | `a/b/ab/abc/full` for search, `abc/full` for de-duplication |
 | `--parse urlpath/url/simple` | A/B/C parser |
 | `--regex` | use regex; fixed strings are faster |
 | `--ignore-case` | ASCII case-insensitive matching |
@@ -347,16 +364,21 @@ If you place `--temp-dir` outside the output directory, killing the process duri
 
 ### `urlpath` default
 
-Best for common URL triples:
+Search and de-duplication use the same field boundaries. Each of these lines has `reports@example.test` in B and `time:10:20` in C.
 
 ```text
-https://host/path:B:C
-https://host:8443/path:B:C
+example.test:reports@example.test:time:10:20
+example.test:8080:reports@example.test:time:10:20
+https://[2001:db8::1]:8443/a:b:reports@example.test:time:10:20
 ```
+
+Two colons give a single possible split. With more colons, the parser skips a leading scheme, bracketed IPv6 address and recognizable port. It preserves spelling such as `https\://`. When a path, query or fragment contains colons, a colon-delimited email address helps locate B. B can also contain ordinary text.
+
+Unescaped text can be ambiguous. For example, `example.test:23:time:10` treats `23` as a port. If A never includes a colon and `23` belongs in B, choose `simple`. Use JSONL to check the three fields individually. Resuming an older checkpoint keeps its original parser. New jobs use the updated rules.
 
 ### `url`
 
-More general URL-aware parsing.
+Kept for existing commands. New jobs use the same rules as `urlpath`.
 
 ### `simple`
 

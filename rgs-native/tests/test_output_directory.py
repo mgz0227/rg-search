@@ -1,5 +1,6 @@
 """Exercise output resolution, publication and task logs across the CLI and wizards."""
 
+import csv
 import json
 import os
 from pathlib import Path
@@ -93,6 +94,54 @@ def exercise(binary, root):
     assert (folder / "name.csv").read_bytes() == b"\xef\xbb\xbfA,B,C\nb,station,2\na,station,1\n"
     assert not (folder / "name.txt").exists()
     task("scan", *scan, "-o", "name.txt", "--format", "csv", success=False)
+
+    # Search and duplicate detection use the original fields. Formatting only
+    # selects columns after matching, even if two output lines look the same.
+    readings = root / "readings.txt"
+    readings.write_bytes(b'zone,1:site"one:12\r\nzone,1:site"one:12\nzone,1:site"one:13\r'
+                         b'zone,2:site-two:14\nbroken:12\nother:site:0')
+    stats = root / "search.json"
+    query = ["-p", readings, "-k", "1", "--field", "C", "--output-dir", folder,
+             "--summary", stats, "--quiet"]
+    values = [{"A": "zone,1", "B": 'site"one'}, {"A": "zone,1", "B": 'site"one'},
+              {"A": "zone,2", "B": "site-two"}]
+    for name, option in (("A", "A"), ("B", "b"), ("AB", "A、B")):
+        expected_rows = [{k: v for k, v in row.items() if k in name} for row in values]
+        for fmt in ("txt", "csv", "jsonl"):
+            record = task("scan", *query, "--columns", option, "--format", fmt)
+            path = folder / f"rg_{name.lower()}_results.{fmt}"
+            if fmt == "txt":
+                assert path.read_bytes() == b"".join((":".join(r.values()) + "\n").encode() for r in expected_rows)
+            elif fmt == "csv":
+                assert path.read_bytes().startswith(b"\xef\xbb\xbf")
+                with path.open(encoding="utf-8-sig", newline="") as f:
+                    assert list(csv.DictReader(f)) == expected_rows
+            else:
+                assert [json.loads(line) for line in path.read_bytes().splitlines()] == expected_rows
+            info = json.loads(stats.read_bytes())
+            assert info["columns"] == name.lower() and info["lines_read"] == 6
+            assert info["candidate_lines"] == 5 and info["skipped_candidates"] == 1
+            assert info["written_results"] == 3 and info["duplicates_removed"] == 1
+            assert f"columns={name.lower()}" in record and "skipped_candidates=1" in record
+    task("scan", *query, "--columns", "A, B", "--format", "txt", "-o", "all", "--no-dedupe")
+    assert len((folder / "all.txt").read_bytes().splitlines()) == 4
+    task("--cli", answers=f'"{source}"\n\nstation\n\n新建目录\ntxt\nab\n'.encode())
+    assert (custom_json.parent / "rg_ab_results.txt").read_bytes() == b"b:station\na:station\n"
+    for invalid in ("aa", "A,,B", ",A", "ab,", "extra"):
+        task("scan", *query, "--columns", invalid, "-o", "invalid.csv", success=False)
+    assert not (folder / "invalid.csv").exists()
+    task("dedupe", "-p", readings, "--columns", "ab", "-o", "invalid.txt", success=False)
+
+    # A multibyte character crosses a JSON escape buffer boundary. Check both
+    # normalized fields and the original control characters in the metadata.
+    long_note = "x" * 65535 + '雪"\\' + "z" * 65534 + '\tline\x01'
+    original = "zone:station:" + long_note
+    readings.write_bytes(original.encode())
+    task("scan", "-p", readings, "-k", "station", "--columns", "full", "--keep-matches",
+         "--output-dir", folder, "-o", "notes.jsonl", "--quiet")
+    row = json.loads((folder / "notes.jsonl").read_bytes())
+    assert row["C"] == long_note.replace("\t", " ").replace("\x01", "")
+    assert row["matches"] == "station" and row["line"] == 1 and row["source_line"] == original
     task("dedupe", "-p", source, "--output-dir", folder, "-o", "按站点", "--resume", "--quiet")
     assert (folder / "按站点.txt").read_bytes() == expected
     assert not list(folder.glob("*.rgs-resume"))

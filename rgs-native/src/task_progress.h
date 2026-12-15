@@ -22,7 +22,10 @@ static std::string result_counts(Mode mode, const Stats& stats) {
     } else {
         text << "written=" << stats.written << " parsed=" << stats.parsed_triples
              << " duplicates=" << stats.duplicates;
-        if (mode == Mode::Scan) text << " matched=" << stats.field_hits;
+        if (mode == Mode::Scan)
+            text << " matched=" << stats.field_hits << " lines=" << stats.lines_read
+                 << " candidates=" << stats.candidate_lines << " skipped_candidates="
+                 << stats.candidate_lines.load() - stats.parsed_triples.load();
         else text << " lines=" << stats.candidate_lines << " skipped_lines="
                   << stats.candidate_lines.load() - stats.parsed_triples.load();
     }
@@ -146,6 +149,7 @@ public:
         std::string detail = label_ + (ok ? "已完成 " : "失败 ");
         if (!ok) detail += "phase=" + phase_ + " published=" + (published_ ? "yes " : "no ");
         detail += result_counts(mode_, stats) + " elapsed=" + elapsed_text(elapsed);
+        if (mode_ == Mode::Scan && ok) detail += " columns=" + args.columns;
         if (!ok) detail += " error=" + error;
         log_event(event, detail);
         if (summary_.empty()) return;
@@ -229,7 +233,10 @@ private:
             if (!eta.empty()) s << " ETA " << eta;
         }
         if (phase_ == "枚举输入文件") s << " 已匹配 " << matched << " 个文件";
-        else if (mode_ == Mode::Split) s << " 已分 " << written << " 份";
+        else if (mode_ == Mode::Split) {
+            if (matched > 1) s << " 文件 " << files << '/' << matched;
+            s << " 已分 " << written << " 份";
+        }
         else if (mode_ == Mode::Scan) s << " 文件 " << files << '/' << matched << " 已写 " << written << " 行";
         else if (phase_ == "扫描") {
             s << " 文件 " << files << '/' << matched << " 分块 " << chunks
@@ -279,7 +286,10 @@ private:
             field("用时", elapsed);
             if (total_) field(input_phase ? "输入" : "分块", bytes / unit, '/', total_ / unit, suffix);
             if (phase_ == "枚举输入文件") field("文件", matched.load());
-            if (mode_ == Mode::Split) field("已分", written.load(), "份");
+            if (mode_ == Mode::Split) {
+                if (matched > 1 && phase_ != "枚举输入文件") field("文件", files.load(), '/', matched.load());
+                field("已分", written.load(), "份");
+            }
             else if (mode_ == Mode::Scan) field("已写", written.load(), "行");
             else if (phase_ == "扫描") {
                 field("文件", files.load(), '/', matched.load());

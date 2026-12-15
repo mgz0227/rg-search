@@ -5,8 +5,30 @@ static std::string output_format(const fs::path& path) {
     return {};
 }
 
-static std::string default_output(Mode mode) {
-    return mode == Mode::Dedupe ? "rg_abc_deduped.txt" : "rg_abc_results.csv";
+static std::string output_columns(Mode mode, const std::string& value) {
+    auto rest = trim_view(value);
+    if (lower_ascii(std::string(rest)) == "full") return "full";
+    std::string columns;
+    for (const char name : std::string_view("abc")) {
+        if (rest.empty()) break;
+        if (rest.front() != name && rest.front() != name - 'a' + 'A') continue;
+        columns += name;
+        rest = trim_view(rest.substr(1));
+        if (rest.starts_with(',') || rest.starts_with("、") || rest.starts_with("，")) {
+            rest = trim_view(rest.substr(rest.front() == ',' ? 1 : 3));
+            if (rest.empty()) throw std::invalid_argument("输出列的分隔符后缺少列名。");
+        }
+    }
+    const bool compact = columns == "a" || columns == "b" || columns == "ab";
+    if (!rest.empty() || (columns != "abc" && !(mode == Mode::Scan && compact)))
+        throw std::invalid_argument(mode == Mode::Scan ? "检索输出列可选 a、b、ab、abc 或 full。"
+                                                      : "独立去重输出列可选 abc 或 full。");
+    return columns;
+}
+
+static std::string default_output(Mode mode, std::string_view columns = "abc") {
+    if (mode == Mode::Dedupe) return "rg_abc_deduped.txt";
+    return "rg_" + std::string(columns == "full" ? "abc" : columns) + "_results.csv";
 }
 
 static fs::path checkpoint_path(const fs::path& output, const std::string& temp_dir) {
@@ -20,24 +42,35 @@ static bool same_file(const fs::path& a, const fs::path& b) {
     return same_path_key(a, b) || fs::equivalent(a, b, ec);
 }
 
+static fs::path default_split_dir(const fs::path& source, bool directory) {
+    if (!directory) return source.parent_path() / (source.stem().string() + "_split");
+    auto folder = fs::absolute(source).lexically_normal();
+    if (folder == folder.root_path()) return folder / "rgs_split";
+    if (!folder.has_filename()) folder = folder.parent_path();
+    folder += "_split";
+    return folder;
+}
+
 static void resolve_output(Args& args) {
     fs::path path(args.output);
     if (args.mode == Mode::Split) {
         if (!args.output_dir.empty() && !path.empty())
             throw std::invalid_argument("分割时 -o 和 --output-dir 只需指定一个输出目录。");
         if (!args.output_dir.empty()) path = args.output_dir;
-        if (!args.paths.empty()) {
-            const fs::path source(args.paths.front());
-            if (path.empty()) path = source.parent_path() / (source.stem().string() + "_split");
-            if (args.split_prefix.empty()) args.split_prefix = source.stem().string();
-            else if (output_format(args.split_prefix) == "txt") args.split_prefix.resize(args.split_prefix.size() - 4);
-        }
+        if (args.paths.size() != 1 || args.paths.front().empty())
+            throw std::invalid_argument("请选择一个 TXT 文件或目录。");
+        const fs::path source(args.paths.front());
+        args.split_directory = fs::is_directory(source);
+        if (path.empty()) path = default_split_dir(source, args.split_directory);
+        if (args.split_prefix.empty() && !args.split_directory) args.split_prefix = source.stem().string();
+        else if (output_format(args.split_prefix) == "txt") args.split_prefix.resize(args.split_prefix.size() - 4);
         args.output = path.string();
         args.format = "txt";
         return;
     }
 
-    const auto fallback = default_output(args.mode);
+    args.columns = output_columns(args.mode, args.columns);
+    const auto fallback = default_output(args.mode, args.columns);
     std::error_code ec;
     if (!args.output_dir.empty()) {
         if (!path.empty() && (path != path.filename() || path == "." || path == ".."))

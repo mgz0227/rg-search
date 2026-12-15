@@ -16,7 +16,7 @@ https://example.com/login:user:pass
 https://example.com:8443/path:user:pa:ss
 ```
 
-其中 `A` 可以是 URL，解析器会正确跳过 `https://` 和常见端口；`C` 字段可以继续包含冒号。
+`A` 可包含域名、协议、端口和路径，`B` 可为邮箱或普通文本，`C` 可包含更多冒号。每行独立解析。
 
 > 本工具仅用于本机、授权范围内的数据审计、日志整理与安全测试。请勿用于未授权的数据收集、账号访问或凭据滥用。
 
@@ -43,7 +43,7 @@ https://example.com:8443/path:user:pa:ss
 
 ## 编译
 
-可用 `rgs --version` 查看版本。Release 构建使用 Git 标签（如 `v5.8.0`），直接从源码编译默认显示 `dev`。
+可用 `rgs --version` 查看版本。Release 构建使用 Git 标签（如 `v5.9.0`），直接从源码编译默认显示 `dev`。
 
 ### Linux / macOS
 
@@ -137,18 +137,34 @@ http://127.0.0.1:17627/
 
 检索默认输出 `rg_abc_results.csv`，独立去重默认输出 `rg_abc_deduped.txt`。向导中只填 `csv`、`txt` 或 `jsonl` 可使用默认主文件名。命令行可单独用 `-o` 指定完整文件路径，配合 `--output-dir` 时 `-o` 只填文件名。
 
-检索和去重根据 `.csv`、`.txt` 或 `.jsonl` 推断格式。新建的无扩展名文件会补上后缀，指定 `--format` 会调整已知后缀。若自动改名会覆盖已有文件，需明确填写目标文件名。原有断点沿用已记录的路径。完整列请选 CSV 或 JSONL，TXT 始终写成一行一条 `A:B:C`。
+检索和去重根据 `.csv`、`.txt` 或 `.jsonl` 推断格式。新建的无扩展名文件会补上后缀，指定 `--format` 会调整已知后缀。若自动改名会覆盖已有文件，需明确填写目标文件名。原有断点沿用已记录的路径。完整列请选 CSV 或 JSONL。TXT 每行一条记录，按选定的列用冒号连接。
+
+### 检索输出列
+
+`--field` 选择在哪一列查找，`--columns` 选择写出哪些列。命令行、向导和浏览器都支持 `a`、`b`、`ab`、`abc`（默认）和 `full`。输入 `A,B` 或 `A、B` 等同于 `ab`。独立去重仍支持 `abc` 和 `full`。
+
+```bash
+./rgs scan -p ./readings -k station --field B --columns ab --format txt --output-dir ./results
+```
+
+上例生成 `results/rg_ab_results.txt`，每行仅写 `A:B`。选 CSV 时表头为 `A,B`，选 JSONL 时每个对象仅含 A 和 B。完整的三列仍是判断重复的依据，只有 C 不同的两行会分别保留。
+
+检索摘要里的 `lines_read` 统计实际读取行数，`candidate_lines` 统计进入解析的候选行数，`skipped_candidates` 表示其中解析失败的行数。固定关键词会先筛选候选行，正则模式会解析全部已读行。
 
 ## 独立 TXT 分割
 
-菜单选 `4`、直接运行 `./rgs split` 或在 GUI 中选择「TXT 分割」。去重完成后，单独选择生成的 TXT 即可切分。分割只读源文件，无需关键词，也不会解析、排序或再次去重。
+菜单选 `4`、直接运行 `./rgs split` 或在 GUI 中选择「TXT 分割」。输入可以是去重后生成的单个 TXT 或包含多个 TXT 的目录。分割只读源文件，无需关键词，也不会解析、排序或再次去重。
 
 ```bash
 ./rgs split -p ./readings.txt --size 1.5G --output-dir ./parts --prefix readings
+./rgs split -p ./reports --size 500M --output-dir ./parts
+./rgs split -p ./reports --no-recursive --size 500M --prefix monthly
 ```
 
 - `--size` 默认 `1G`，纯数字按字节。`K`、`M`、`G`、`T` 按 1024 进位，也接受 `512MB`、`64MiB` 等写法。
 - 默认在源文件旁创建 `readings_split`，依次写入 `readings.part000001.txt`、`readings.part000002.txt` 等。已有同前缀分片时停止并提示更换目录或前缀。空文件生成零份。
+- 目录模式默认递归处理 `.txt` 文件，扩展名不区分大小写。`--no-recursive` 只处理当前层。输出目录默认建在输入目录旁，例如 `reports_split`。不能与输入目录相同。若输出位于输入目录内，程序会跳过该子树。遍历时跳过符号链接、Windows 目录联接和程序的临时目录。
+- 每个源文件保留相对目录，独立从 `part000001` 编号。例如 `reports/一月/记录.txt` 会生成 `parts/一月/记录.part000001.txt`。加上 `--prefix monthly` 后，分片名为 `monthly_记录.part000001.txt`。写入前检查整批分片名，遇到冲突则停止。`--summary` 的 JSON 含 `files` 数组，逐个列出源文件、输出位置、字节数、分片数和超长行数。
 - 每份在大小上限内尽量容纳完整行。单行超过上限时独占一份，并计入 `oversized_lines`。保留空行、原始顺序、`LF`、`CRLF`、单独的 `CR` 和末尾没有换行的最后一行。
 - 按字节保留原文，支持 UTF-8 和带 BOM 的 UTF-16、UTF-32。BOM 只在原位置出现。按文件名顺序以二进制方式拼接可还原源文件。
 - 分割先在输出目录的 `.rgs-split.tmp.*` 子目录中暂存，确认源文件大小和修改时间未变后再提交。强制退出可能留下暂存目录或部分分片。分割没有断点续跑，重试前请确认旧任务已退出并使用空目录。
@@ -245,7 +261,7 @@ example.com
 
 ### 输出完整元数据
 
-默认 `--columns abc` 只输出三列，最快。
+默认 `--columns abc` 只输出三列。
 
 需要文件名、行号、原始行、匹配关键词时：
 
@@ -305,12 +321,13 @@ A,B,C,file,line,source_line,matches
 | `--keyword-file` | 一行一个关键词 |
 | `--output-dir DIR` | 三个任务通用，自动创建目录 |
 | `-o, --output` | 检索或去重的文件名或路径。分割时表示目录 |
-| `split` | 独立分割一个 TXT |
+| `split` | 分割单个 TXT 或一个目录中的所有 TXT |
+| `--no-recursive` | 分割目录时只处理当前层 |
 | `-s, --size` | 分片大小上限，默认 `1G` |
 | `--prefix` | 分片文件名前缀，默认使用原文件主名 |
 | `--field ANY/A/B/C` | 要检索的字段，默认 `B` |
 | `--format csv/txt/jsonl` | 检索默认 `csv`，独立去重默认 `txt` |
-| `--columns abc/full` | `abc` 最快；`full` 输出元数据 |
+| `--columns` | 检索支持 `a/b/ab/abc/full`，独立去重支持 `abc/full` |
 | `--parse urlpath/url/simple` | 三段式解析器 |
 | `--regex` | 使用正则，通常比固定字符串慢 |
 | `--ignore-case` | ASCII 忽略大小写，略慢 |
@@ -333,18 +350,21 @@ A,B,C,file,line,source_line,matches
 
 ### `urlpath` 默认推荐
 
-适合大多数 URL 三段式：
+检索和去重使用相同的字段边界。以下三行的 B 都是 `reports@example.test`，C 都是 `time:10:20`。
 
 ```text
-https://host/path:B:C
-https://host:8443/path:B:C
+example.test:reports@example.test:time:10:20
+example.test:8080:reports@example.test:time:10:20
+https://[2001:db8::1]:8443/a:b:reports@example.test:time:10:20
 ```
 
-优先从 `scheme://` 后的路径位置寻找 A/B 分隔符，速度快。
+只有两个冒号时直接拆成三段。冒号更多时，程序会跳过开头的协议、方括号包围的 IPv6 地址和可识别的端口，保留原文中的 `https\://` 等写法。路径、查询参数或片段中也含冒号时，优先用两侧有冒号的邮箱形式定位 B。邮箱只用作拆分提示，B 不含 `@` 也可以正常处理。
+
+纯文本没有转义规则时，部分记录存在歧义。例如 `example.test:23:time:10` 中，默认把 `23` 识别为端口。若你的 A 确定不含冒号，且 `23` 应属于 B，请选 `simple`。可用 JSONL 直接核对 A、B、C 三列。旧版建立的断点会沿用旧版解析规则。新建任务才使用新规则。
 
 ### `url`
 
-更通用的 URL 解析，适合 URL 形态不固定的文件。
+为旧命令保留。新建任务使用与 `urlpath` 相同的规则。
 
 ### `simple`
 

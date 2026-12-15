@@ -22,10 +22,20 @@ static void publish_metadata(const fs::path& path, const std::string& data) {
     replace_file(part, path);
 }
 
-static std::string input_snapshot(const Args& args, const std::vector<fs::path>& files) {
+// Never mix rows parsed with different field boundaries in one merge.
+static bool legacy_url_checkpoint(const fs::path& root, const std::string& mode) {
+    if (mode == "simple") return false;
+    std::ifstream in(root / "inputs", std::ios::binary);
+    std::string header, path, columns, parser;
+    return std::getline(in, header) && header == "rgs-dedupe-checkpoint-v1" &&
+           (in >> std::quoted(path) >> columns >> parser) && parser == mode;
+}
+
+static std::string input_snapshot(const Args& args, const std::vector<fs::path>& files, bool legacy_url_fields) {
     std::ostringstream s;
     s << "rgs-dedupe-checkpoint-v1\n" << std::quoted(normalized_path_key(args.output)) << '\n'
-      << args.columns << ' ' << args.parse_mode << ' ' << args.format << ' ' << args.limit << ' '
+      << args.columns << ' ' << args.parse_mode << (args.parse_mode == "simple" || legacy_url_fields ? "" : "-v2")
+      << ' ' << args.format << ' ' << args.limit << ' '
       << args.threads << ' ' << args.merge_fan_in << ' ' << args.dedupe_chunk_bytes << '\n';
     for (const auto& p : files) {
         const auto mtime = fs::last_write_time(p).time_since_epoch();
